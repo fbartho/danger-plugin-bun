@@ -1,0 +1,22 @@
+{
+	"name": "widget",
+	"description": "Draws widgets on a canvas",
+	"author": "Ada Example <ada@example.com>",
+	"license": "MIT",
+	"homepage": "https://example.com/widget#readme",
+	"keywords": ["widget", "canvas", "drawing"],
+	"time": {
+		"created": "2019-03-01T12:00:00.000Z",
+		"modified": "2025-11-20T08:30:00.000Z"
+	},
+	"dist-tags": { "latest": "2.1.0" },
+	"maintainers": [{ "name": "ada" }, { "name": "grace" }],
+	"versions": {
+		"1.0.0": {},
+		"2.0.0": {},
+		"2.1.0": {
+			"dependencies": { "@example/gear": "^1.0.0", "sprocket": "^3.2.0" }
+		}
+	},
+	"readme": "# widget\n\nDraws widgets on a canvas.\n\n```ts\nimport { draw } from \"widget\";\n\ndraw(canvas);\n```\n"
+}

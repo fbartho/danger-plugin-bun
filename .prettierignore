@@ -1,0 +1,4 @@
+dist/
+bun.lock
+src/__snapshots__/
+src/fixtures/

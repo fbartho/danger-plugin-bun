@@ -1,0 +1,31 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`fetchRegistrySummary renders every field of a complete packument 1`] = `
+"<table>
+<tr><td> <h2><a href="https://example.com/widget#readme">widget</a></h2> </td><td> <i>Used in <code>package.json</code></i> </td></tr>
+<tr><td> <b>Author:</b> <wbr/>Ada Example </td><td> <b>Description:</b> <wbr/>Draws widgets on a canvas </td></tr>
+<tr><td> <b>License:</b> <wbr/>MIT </td><td> <b>Homepage:</b> <wbr/><a href="https://example.com/widget#readme">https://<wbr/>example.com/<wbr/>widget#readme</a> </td></tr>
+<tr><td colspan="2"> <b>Keywords:</b> <wbr/>widget, canvas and drawing </td></tr>
+<tr><td> <b>Updated:</b> <wbr/>2 months ago </td><td> <b>Created:</b> <wbr/>7 years ago </td></tr>
+<tr><td> <b>Releases:</b> <wbr/>3 </td><td> <b>Maintainers:</b> <wbr/>2 </td></tr>
+<tr><td colspan="2"> <b>Direct <wbr/>Dependencies:</b> <wbr/><a href='https://www.npmjs.com/package/@example/gear'><code>&#64;example/gear</code></a>, <wbr/><a href='https://www.npmjs.com/package/sprocket'><code>sprocket</code></a> </td></tr>
+</table>
+
+<details>
+<summary><code>README</code></summary><br/>
+
+# widget
+
+Draws widgets on a canvas.
+
+\`\`\`ts
+import { draw } from "widget";
+
+draw(canvas);
+\`\`\`
+
+
+</details>
+
+"
+`;
