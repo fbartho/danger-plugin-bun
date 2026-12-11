@@ -7,6 +7,10 @@ export type StructuredDiff = NonNullable<
 	Awaited<ReturnType<DangerDSLType["git"]["structuredDiffForFile"]>>
 >;
 
+/** A line without its trailing `\r`: git's hunks hold LF lines while a `core.autocrlf` checkout holds CRLF. */
+const withoutCR = (line: string | undefined): string | undefined =>
+	line?.endsWith("\r") ? line.slice(0, -1) : line;
+
 /**
  * Rebuilds a file's base content from its head content and its diff hunks, or returns `undefined` when the hunks do
  * not fit `head`. A deleted file's head is `""`.
@@ -36,7 +40,7 @@ export const reverseApply = (
 				base.push(line);
 				continue;
 			}
-			if (headLines[next] !== line) {
+			if (withoutCR(headLines[next]) !== withoutCR(line)) {
 				return undefined;
 			}
 			if (change.type === "normal") {
@@ -140,25 +144,30 @@ export const jsonDiffOf = (before: unknown, after: unknown): JSONDiff => {
 };
 
 /**
- * The diff of a renamed `package.json`, from its hunks and the checkout. A base the hunks cannot rebuild counts as
- * empty, so every dependency reads as added.
+ * The diff of a renamed `package.json`, from its hunks and the checkout. When the hunks cannot rebuild the base, the
+ * diff is `fallback`, or without one, a diff from an empty base, so every dependency reads as added.
  */
 const renamedFileDiff = async (
 	path: string,
 	diff: StructuredDiff,
+	fallback?: JSONDiff,
 ): Promise<JSONDiff> => {
 	const contents = await baseOf(path, diff);
 	if (!contents || contents.head === undefined) {
-		return {};
+		return fallback ?? {};
 	}
-	return jsonDiffOf(contents.base ?? {}, contents.head);
+	if (contents.base === undefined) {
+		return fallback ?? jsonDiffOf({}, contents.head);
+	}
+	return jsonDiffOf(contents.base, contents.head);
 };
 
 /**
  * The diff of a modified `package.json`. Danger's `JSONDiffForFile` reads a renamed file at its new path in the base,
  * which never settles on Danger's local platform and reads as empty on GitHub, so a rename's diff comes from its
  * hunks instead: one `structuredDiffForFile` reports with a different base path, or one whose `JSONDiffForFile`
- * shows it missing at the base.
+ * shows it missing at the base and whose diff has hunks. GitHub omits a large file's hunks, so a diff without hunks
+ * keeps `JSONDiffForFile`'s result.
  */
 export const modifiedFileDiff = async (
 	path: string,
@@ -170,8 +179,8 @@ export const modifiedFileDiff = async (
 		return renamedFileDiff(path, structured);
 	}
 	const diff = await jsonDiffFor(path);
-	return structured && missingAtBase(diff)
-		? renamedFileDiff(path, structured)
+	return structured?.chunks.length && missingAtBase(diff)
+		? renamedFileDiff(path, structured, diff)
 		: diff;
 };
 

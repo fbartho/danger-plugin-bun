@@ -403,6 +403,51 @@ describe("compact mode", () => {
 			},
 			RENAME_TIMEOUT_MILLISECONDS,
 		);
+
+		const APP_PATH = "packages/app/package.json";
+
+		it(
+			"reads LF hunks against a CRLF checkout",
+			async () => {
+				// Danger's local platform prefixes the base path, so this ordinary edit reads as a rename.
+				const localEdit = `diff --git a/${APP_PATH} b/${APP_PATH}\nindex 1111111..2222222 100644\n--- 'a/' --dst-prefix='b/'${APP_PATH}\n+++ b/${APP_PATH}\n@@ -1,5 +1,6 @@\n {\n \t"dependencies": {\n-\t\t"widget": "^2.0.0"\n+\t\t"widget": "^2.0.0",\n+\t\t"sprocket": "^3.0.0"\n \t}\n }\n`;
+				globals.danger.git.structuredDiffForFile = (path) =>
+					dangerStructuredDiff(localEdit, path);
+				await writeFiles({
+					"package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+					[APP_PATH]:
+						'{\r\n\t"dependencies": {\r\n\t\t"widget": "^2.0.0",\r\n\t\t"sprocket": "^3.0.0"\r\n\t}\r\n}\r\n',
+				});
+				globals.danger.git.modified_files = [APP_PATH];
+				globals.danger.git.JSONDiffForFile = () =>
+					new Promise<JSONDiff>(() => {});
+				await bun({ compact: true, disableCheckForLockfileDiff: true });
+				expect(warnings()).toEqual([
+					`${SPROCKET_LINK} is new to this workspace, added to <code>${APP_PATH}</code>.`,
+				]);
+			},
+			RENAME_TIMEOUT_MILLISECONDS,
+		);
+
+		it.each([[true], [false]])(
+			"keeps Danger's diff when GitHub omits a manifest's hunks (compact: %p)",
+			async (compact) => {
+				const before = { name: "app" };
+				const after = { name: "app", devDependencies: { widget: "^2.0.0" } };
+				// Danger's GitHub platform writes an absent patch as `undefined`, which parses to no hunks.
+				globals.danger.git.structuredDiffForFile = (path) =>
+					dangerStructuredDiff(
+						`\ndiff --git a/${APP_PATH} b/${APP_PATH}\nmodified file mode 0\n--- a/${APP_PATH}\n+++ b/${APP_PATH}\nundefined\n`,
+						path,
+					);
+				await runCompact(
+					{ "package.json": { workspaces: ["packages/*"] }, [APP_PATH]: after },
+					{ [APP_PATH]: await dangerJSONDiff(before, after) },
+					{ compact },
+				);
+				expect(markdowns().join("\n")).toContain(">widget</a></h2>");
+			},
+		);
 	});
 
 	it("groups additions by registry package, not by the name in package.json", async () => {
