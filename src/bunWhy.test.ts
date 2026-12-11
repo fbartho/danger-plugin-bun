@@ -75,7 +75,7 @@ describe("parseBunWhyTop", () => {
 			"zod@3.25.76",
 			"  └─ @scope/app (requires ^3)",
 		].join("\n");
-		expect(parseBunWhyTop("zod", output)).toEqual([
+		expect(parseBunWhyTop("zod", output, "@scope/app")).toEqual([
 			{
 				relation: "dependency",
 				kind: "package",
@@ -110,8 +110,31 @@ describe("parseBunWhyTop", () => {
 		["a dependent before any header", "  └─ a@1.0.0 (requires ^4)"],
 		["a header without dependents", "zod@4.6.7"],
 		["color codes", "zod@4.6.7\n  └─ \u001b[2ma@1.0.0 (requires ^4)\u001b[0m"],
+		["a token that is not a package", "zod@4.6.7\n  └─ ??? (requires ^4)"],
+		[
+			"a bare name other than the root's",
+			"zod@4.6.7\n  └─ stranger (requires ^4)",
+		],
+		["a version that is not semver", "zod@4.6.7\n  └─ a@latest (requires ^4)"],
+		["a tree truncated after ├─", "zod@4.6.7\n  ├─ a@1.0.0 (requires ^4)"],
+		[
+			"a block truncated after ├─ before the next",
+			"zod@4.6.7\n  ├─ a@1.0.0 (requires ^4)\n\nzod@3.0.0\n  └─ b@1.0.0 (requires ^3)",
+		],
+		[
+			"a malformed second version header",
+			"zod@4.6.7\n  └─ a@1.0.0 (requires ^4)\n\nzod@\n  └─ b@1.0.0 (requires ^3)",
+		],
+		[
+			"a second header without a blank line",
+			"zod@4.6.7\n  └─ a@1.0.0 (requires ^4)\nzod@3.0.0\n  └─ b@1.0.0 (requires ^3)",
+		],
+		[
+			"a dependent after the closing └─",
+			"zod@4.6.7\n  └─ a@1.0.0 (requires ^4)\n  └─ b@1.0.0 (requires ^4)",
+		],
 	])("rejects %s", (_case, output) => {
-		expect(parseBunWhyTop("zod", output)).toBeUndefined();
+		expect(parseBunWhyTop("zod", output, "app")).toBeUndefined();
 	});
 });
 

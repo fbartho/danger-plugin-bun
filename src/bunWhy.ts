@@ -1,4 +1,5 @@
 import * as childProcess from "node:child_process";
+import { valid } from "semver";
 import { escapePackageName } from "./registry";
 
 const BUN_WHY_TIMEOUT_MILLISECONDS = 30_000;
@@ -56,39 +57,39 @@ export type BunWhyDependent = { relation: BunWhyRelation } & (
 	| { kind: "package"; name: string; version: string }
 );
 
-const HEADER_LINE = /^(\S+)$/;
 const DEPENDENT_LINE =
-	/^ {2}[├└]─ (?:(dev|peer|optional peer|optional) )?(.+?) \(requires .*\)$/;
+	/^ {2}([├└])─ (?:(dev|peer|optional peer|optional) )?(.+?) \(requires .*\)$/;
+const PACKAGE_NAME = /^(?:@[\w.~-]+\/)?[\w.~-]+$/;
 /** Bun names a workspace's root package this way; outside a workspace it prints the root's bare name. */
 const ROOT_PACKAGE = "the root package";
 
+/** `name@version`, where the version is semver or `workspace`, or `undefined` for any other token. */
 const splitVersion = (
-	spec: string,
-): { name: string; version?: string } | undefined => {
-	if (/\s/.test(spec)) {
-		return undefined;
-	}
-	const separator = spec.lastIndexOf("@");
-	return separator > 0
-		? { name: spec.slice(0, separator), version: spec.slice(separator + 1) }
-		: { name: spec };
+	token: string,
+): { name: string; version: string } | undefined => {
+	const separator = token.lastIndexOf("@");
+	const name = token.slice(0, separator);
+	const version = token.slice(separator + 1);
+	return separator > 0 &&
+		PACKAGE_NAME.test(name) &&
+		(version === "workspace" || valid(version))
+		? { name, version }
+		: undefined;
 };
 
 const parseDependent = (
 	relation: BunWhyRelation,
-	spec: string,
+	token: string,
+	rootName: string | undefined,
 ): BunWhyDependent | undefined => {
-	if (spec === ROOT_PACKAGE) {
+	if (token === ROOT_PACKAGE || token === rootName) {
 		return { relation, kind: "root" };
 	}
-	const parsed = splitVersion(spec);
+	const parsed = splitVersion(token);
 	if (!parsed) {
 		return undefined;
 	}
 	const { name, version } = parsed;
-	if (version === undefined) {
-		return { relation, kind: "root" };
-	}
 	return version === "workspace"
 		? { relation, kind: "workspace", name }
 		: { relation, kind: "package", name, version };
@@ -96,40 +97,54 @@ const parseDependent = (
 
 /**
  * Parses `bun why --top <packageName>` output into the dependents of every installed version of `packageName`.
- * Returns `undefined` for any line it does not recognize, and for output listing no dependent.
+ * `rootName` is the `name` of the root package in the directory `bun why` ran in, which Bun prints bare outside a
+ * workspace. Returns `undefined` for output it does not fully recognize: an unknown line or token, a malformed or
+ * foreign version header, a version block not closed by `└─`, or no dependent at all.
  */
 export const parseBunWhyTop = (
 	packageName: string,
 	output: string,
+	rootName?: string,
 ): BunWhyDependent[] | undefined => {
 	const dependents: BunWhyDependent[] = [];
-	let inBlock = false;
+	// Each version block is a header, `├─` lines, and one closing `└─` line; blank lines separate blocks.
+	let state: "header" | "dependents" | "closed" = "header";
 	for (const line of output.split("\n")) {
 		if (line === "") {
-			inBlock = false;
-			continue;
-		}
-		const dependentMatch = DEPENDENT_LINE.exec(line);
-		if (dependentMatch) {
-			const dependent =
-				inBlock &&
-				parseDependent(
-					(dependentMatch[1] ?? "dependency") as BunWhyRelation,
-					dependentMatch[2] ?? "",
-				);
-			if (!dependent) {
+			if (state === "dependents") {
 				return undefined;
 			}
-			dependents.push(dependent);
+			if (state === "closed") {
+				state = "header";
+			}
 			continue;
 		}
-		const header = HEADER_LINE.test(line) ? splitVersion(line) : undefined;
-		if (inBlock || header?.name !== packageName || !header.version) {
+		if (state === "header") {
+			const header = splitVersion(line);
+			if (header?.name !== packageName || header.version === "workspace") {
+				return undefined;
+			}
+			state = "dependents";
+			continue;
+		}
+		const match = DEPENDENT_LINE.exec(line);
+		const dependent =
+			state === "dependents" && match
+				? parseDependent(
+						(match[2] ?? "dependency") as BunWhyRelation,
+						match[3] ?? "",
+						rootName,
+					)
+				: undefined;
+		if (!dependent) {
 			return undefined;
 		}
-		inBlock = true;
+		dependents.push(dependent);
+		if (match?.[1] === "└") {
+			state = "closed";
+		}
 	}
-	return dependents.length ? dependents : undefined;
+	return state === "dependents" || !dependents.length ? undefined : dependents;
 };
 
 /** Wraps `bun why` output in a `<details>` block with a fence longer than any backtick run inside it. */
