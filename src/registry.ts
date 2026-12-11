@@ -64,9 +64,24 @@ const npmPackageURL = (name: string): string =>
 export const packageLink = (name: string): string =>
 	`<a href='${escapeHTML(npmPackageURL(name))}'><code>${escapePackageName(name)}</code></a>`;
 
-/** Shows `name` and links to `registryName`, its `npm:` alias target. */
-export const aliasLink = (name: string, registryName: string): string =>
-	`<a href='${escapeHTML(npmPackageURL(registryName))}'><code>${escapePackageName(name)}</code></a>`;
+/** Collapses every run of whitespace holding a line break into one space. */
+const oneLine = (text: string): string => text.replace(/\s*[\r\n]+\s*/g, " ");
+
+/**
+ * Registry text as HTML for a table cell, or `undefined` when it is not a string. It stays on one line, so a blank
+ * line cannot end the HTML block, and its `@` is escaped, so it cannot mention anyone.
+ */
+const registryText = (text: unknown): string | undefined =>
+	typeof text === "string" ? escapePackageName(oneLine(text)) : undefined;
+
+/** The packument's homepage on one line, else the package's npmjs.com page. */
+const homepageOf = (
+	packument: Packument | undefined,
+	registryName: string,
+): string =>
+	typeof packument?.homepage === "string" && packument.homepage
+		? oneLine(packument.homepage)
+		: npmPackageURL(registryName);
 
 /** Lets a long URL wrap after each slash, so it cannot widen the table. */
 const wrappableURL = (url: string): string =>
@@ -202,7 +217,7 @@ export const fetchRegistrySummary = async (
 	// Two columns: a wider table overflows the viewport on mobile.
 	const rows: RegistryTableCell[][] = [];
 
-	const homepage = packument.homepage || npmPackageURL(registryName);
+	const homepage = homepageOf(packument, registryName);
 	const homepageLink = (text: string) =>
 		`<a href="${escapeHTML(homepage)}">${text}</a>`;
 	rows.push([
@@ -214,24 +229,21 @@ export const fetchRegistrySummary = async (
 	]);
 
 	rows.push([
-		field("Author", escapeHTML(authorName(packument.author) ?? "Unknown")),
-		field("Description", escapeHTML(packument.description ?? "")),
+		field("Author", registryText(authorName(packument.author)) ?? "Unknown"),
+		field("Description", registryText(packument.description) ?? ""),
 	]);
 
-	const license = findLicense(packument);
+	const license = registryText(findLicense(packument));
 	rows.push([
-		field("License", license ? escapeHTML(license) : "<b>NO LICENSE FOUND</b>"),
+		field("License", license || "<b>NO LICENSE FOUND</b>"),
 		field("Homepage", homepageLink(wrappableURL(homepage))),
 	]);
 
-	if (packument.keywords?.length) {
-		rows.push([
-			field(
-				"Keywords",
-				danger.utils.sentence(packument.keywords.map(escapeHTML)),
-				2,
-			),
-		]);
+	const keywords = Array.isArray(packument.keywords)
+		? packument.keywords.flatMap((keyword) => registryText(keyword) ?? [])
+		: [];
+	if (keywords.length) {
+		rows.push([field("Keywords", danger.utils.sentence(keywords), 2)]);
 	}
 
 	const created = timeAgoIfValid(packument.time?.created) ?? "Unknown";
@@ -307,28 +319,36 @@ export const renderRegistryTable = (
 	usedIn: string[],
 ): string => `${renderTable(summary.rows, usedIn)}\n${summary.readmeSection}\n`;
 
-/** A `package.json` that adds a dependency, with the specifier it adds. */
+/** A `package.json` that adds a dependency, with the name and specifier it adds it under. */
 export interface AddedIn {
 	path: string;
+	/** The dependency's key in the `package.json`, which differs from the registry name for an `npm:` alias. */
+	name?: string;
 	specifier?: string;
 	/** The catalog entry a `catalog:` specifier refers to. */
 	catalogEntry?: string;
 }
 
-const renderAddedIn = ({ path, specifier, catalogEntry }: AddedIn): string => {
+const renderAddedIn = (
+	{ path, name, specifier, catalogEntry }: AddedIn,
+	registryName: string,
+): string => {
+	const alias =
+		name === undefined || name === registryName
+			? ""
+			: ` as <code>${escapePackageName(name)}</code>`;
 	if (specifier === undefined) {
-		return `<code>${escapeHTML(path)}</code>`;
+		return `<code>${escapeHTML(path)}</code>${alias}`;
 	}
 	const resolved =
 		catalogEntry === undefined
 			? ""
-			: ` → <code>${escapeHTML(catalogEntry)}</code>`;
-	return `<code>${escapeHTML(path)}</code> (<code>${escapeHTML(specifier)}</code>${resolved})`;
+			: ` → <code>${escapePackageName(catalogEntry)}</code>`;
+	return `<code>${escapeHTML(path)}</code>${alias} (<code>${escapePackageName(specifier)}</code>${resolved})`;
 };
 
-/** What the compact table shows for one new dependency. */
+/** What the compact table shows for one new registry package. */
 export interface CompactTableInput {
-	displayName: string;
 	registryName: string;
 	/** Missing when the registry lookup failed. */
 	packument?: Packument;
@@ -337,40 +357,37 @@ export interface CompactTableInput {
 	installTree?: string;
 }
 
-/** Renders a new dependency's compact table, leaving out the rows a missing packument cannot fill. */
+/** Renders a new registry package's compact table, leaving out the rows a missing packument cannot fill. */
 export const renderCompactTable = ({
-	displayName,
 	registryName,
 	packument,
 	addedIn,
 	installTree,
 }: CompactTableInput): string => {
-	const homepage = packument?.homepage || npmPackageURL(registryName);
+	const homepage = homepageOf(packument, registryName);
 	const rows: RegistryTableCell[][] = [
 		[
 			{
 				kind: "html",
-				html: `<h2><a href="${escapeHTML(homepage)}">${escapePackageName(displayName)}</a></h2>`,
+				html: `<h2><a href="${escapeHTML(homepage)}">${escapePackageName(registryName)}</a></h2>`,
 			},
 			{
 				kind: "html",
-				html: `<i>Added to ${addedIn.map(renderAddedIn).join(", ")}</i>`,
+				html: `<i>Added to ${addedIn.map((entry) => renderAddedIn(entry, registryName)).join(", ")}</i>`,
 			},
 		],
 	];
 
 	if (packument) {
-		if (packument.description) {
-			rows.push([field("Description", escapeHTML(packument.description), 2)]);
+		const description = registryText(packument.description);
+		if (description) {
+			rows.push([field("Description", description, 2)]);
 		}
 
-		const license = findLicense(packument);
+		const license = registryText(findLicense(packument));
 		rows.push([
-			field("Author", escapeHTML(authorName(packument.author) ?? "Unknown")),
-			field(
-				"License",
-				license ? escapeHTML(license) : "<b>NO LICENSE FOUND</b>",
-			),
+			field("Author", registryText(authorName(packument.author)) ?? "Unknown"),
+			field("License", license || "<b>NO LICENSE FOUND</b>"),
 		]);
 
 		const created = timeAgoIfValid(packument.time?.created) ?? "Unknown";

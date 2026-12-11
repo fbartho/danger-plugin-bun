@@ -2,12 +2,12 @@ import type { DangerDSLType } from "danger";
 import { posix } from "node:path";
 import { parseBunWhyTop } from "./bunWhy";
 import type { BunWhyDependent } from "./bunWhy";
-import { isRecord, readJSON } from "./checks";
 import type { CompactCollector, CompactReport, Options } from "./checks";
+import { isRecord, readJSON } from "./json";
 import {
-	aliasLink,
 	escapeHTML,
 	escapePackageName,
+	packageLink,
 	renderCompactTable,
 } from "./registry";
 
@@ -81,6 +81,13 @@ export const installTreeText = (
 	return `already present via ${danger.utils.sentence(named)}`;
 };
 
+const packageNameAt = async (path: string): Promise<string | undefined> => {
+	const packageJSON = await readJSON(path).catch(() => undefined);
+	return isRecord(packageJSON) && typeof packageJSON.name === "string"
+		? packageJSON.name
+		: undefined;
+};
+
 const addingPackages = async (
 	report: CompactReport,
 	directory: string,
@@ -91,29 +98,35 @@ const addingPackages = async (
 			adding.root = true;
 			continue;
 		}
-		const packageJSON = await readJSON(path).catch(() => undefined);
-		if (isRecord(packageJSON) && typeof packageJSON.name === "string") {
-			adding.workspaces.add(packageJSON.name);
+		const name = await packageNameAt(path);
+		if (name !== undefined) {
+			adding.workspaces.add(name);
 		}
 	}
 	return adding;
 };
 
 const installTreeFor = async (
+	registryName: string,
 	report: CompactReport,
 ): Promise<string | undefined> => {
 	if (!report.bunWhy) {
 		return undefined;
 	}
-	const dependents = parseBunWhyTop(report.registryName, report.bunWhy.output);
+	const { directory, output } = report.bunWhy;
+	const dependents = parseBunWhyTop(
+		registryName,
+		output,
+		await packageNameAt(posix.join(directory, "package.json")),
+	);
 	if (!dependents) {
 		return undefined;
 	}
-	return installTreeText(
-		dependents,
-		await addingPackages(report, report.bunWhy.directory),
-	);
+	return installTreeText(dependents, await addingPackages(report, directory));
 };
+
+const byCodeUnit = (a: string, b: string): number =>
+	a < b ? -1 : a > b ? 1 : 0;
 
 const pathList = (paths: string[]): string =>
 	danger.utils.sentence(
@@ -121,45 +134,39 @@ const pathList = (paths: string[]): string =>
 	);
 
 /**
- * Posts compact mode's output: a Danger call at `level` for each new dependency, its compact table,
- * and one line listing the reused dependencies.
+ * Posts compact mode's output: a Danger call at `level` for each new registry package, its compact table,
+ * and one line listing the reused ones.
  */
 export const postCompactReports = async (
 	collector: CompactCollector,
 	level: NewDependencyLevel,
 ): Promise<void> => {
-	const newNames = Object.keys(collector.reports).sort();
-	for (const name of newNames) {
-		const { registryName, addedIn } = collector.reports[name]!;
+	const reports = [...collector.reports].sort(([a], [b]) => byCodeUnit(a, b));
+	for (const [registryName, { addedIn }] of reports) {
 		DANGER_CALLS[level](
-			`${aliasLink(name, registryName)} is new to this workspace, added to ${pathList(addedIn.map(({ path }) => path))}.`,
+			`${packageLink(registryName)} is new to this workspace, added to ${pathList(addedIn.map(({ path }) => path))}.`,
 		);
 	}
 
-	for (const name of newNames) {
-		const report = collector.reports[name]!;
-		report.addedIn.sort((a, b) =>
-			a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
-		);
+	for (const [registryName, report] of reports) {
+		report.addedIn.sort((a, b) => byCodeUnit(a.path, b.path));
 		markdown(
 			renderCompactTable({
-				displayName: name,
-				registryName: report.registryName,
+				registryName,
 				packument: report.packument,
 				addedIn: report.addedIn,
-				installTree: await installTreeFor(report),
+				installTree: await installTreeFor(registryName, report),
 			}),
 		);
 	}
 
-	const reusedNames = Object.keys(collector.reused).sort();
-	if (reusedNames.length) {
-		const entries = reusedNames.map((name) => {
-			const { registryName, usedIn } = collector.reused[name]!;
+	const reused = [...collector.reused].sort(([a], [b]) => byCodeUnit(a, b));
+	if (reused.length) {
+		const entries = reused.map(([registryName, usedIn]) => {
 			const paths = [...usedIn]
 				.sort()
 				.map((path) => `<code>${escapeHTML(path)}</code>`);
-			return `${aliasLink(name, registryName)} in ${paths.join(", ")}`;
+			return `${packageLink(registryName)} in ${paths.join(", ")}`;
 		});
 		markdown(`Reused dependencies: ${entries.join("; ")}`);
 	}

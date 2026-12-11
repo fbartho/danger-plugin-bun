@@ -20,6 +20,7 @@ import {
 	type NewDependencyReports,
 } from "./checks";
 import {
+	dangerJSONDiff,
 	enterCheckout,
 	installDangerGlobals,
 	mockExecFile,
@@ -190,16 +191,43 @@ describe("checkForLockfileDiff", () => {
 			expect(globals.warn).not.toHaveBeenCalled();
 		});
 
-		it("warns when a catalog under workspaces changes", async () => {
-			const catalogs = (version: string) => ({
-				packages: ["packages/*"],
-				catalogs: { legacy: { sprocket: version } },
-			});
-			await checkForLockfileDiff("package.json", {
-				workspaces: { before: catalogs("^3.0.0"), after: catalogs("^3.1.0") },
-			});
-			expect(globals.warn).toHaveBeenCalledTimes(1);
-		});
+		it.each([
+			[
+				"workspaces.catalog",
+				(version: string) => ({
+					workspaces: {
+						packages: ["packages/*"],
+						catalog: { sprocket: version },
+					},
+				}),
+			],
+			[
+				"workspaces.catalogs.<name>",
+				(version: string) => ({
+					workspaces: {
+						packages: ["packages/*"],
+						catalogs: { legacy: { sprocket: version } },
+					},
+				}),
+			],
+			[
+				"catalogs.<name>",
+				(version: string) => ({
+					workspaces: ["packages/*"],
+					catalogs: { legacy: { sprocket: version } },
+				}),
+			],
+		])(
+			"warns when %s changes, in the diff shape Danger emits",
+			async (_where, root) => {
+				await writeFiles({ "package.json": JSON.stringify(root("^3.1.0")) });
+				await checkForLockfileDiff(
+					"package.json",
+					await dangerJSONDiff(root("^3.0.0"), root("^3.1.0")),
+				);
+				expect(globals.warn).toHaveBeenCalledTimes(1);
+			},
+		);
 
 		it("ignores catalogs Bun does not read", async () => {
 			await writeFiles({
@@ -293,7 +321,7 @@ describe("registryNameFor", () => {
 
 describe("checkForNewDependencies", () => {
 	it("skips workspace: dependencies for registry lookup", async () => {
-		const reports: NewDependencyReports = {};
+		const reports: NewDependencyReports = new Map();
 		await checkForNewDependencies(
 			"package.json",
 			addedDependencies({
@@ -303,7 +331,7 @@ describe("checkForNewDependencies", () => {
 			reports,
 		);
 
-		expect(Object.keys(reports)).toEqual(["widget"]);
+		expect([...reports.keys()]).toEqual(["widget"]);
 		expect(registry).toHaveBeenCalledTimes(1);
 		expect(requestURL(registry.mock.calls[0]?.[0])).toEndWith("/widget");
 		expect(globals.warn).not.toHaveBeenCalled();
@@ -325,7 +353,7 @@ describe("checkForNewDependencies", () => {
 				"package.json": JSON.stringify(rootPackageJSON),
 				"packages/app/package.json": "{}",
 			});
-			const reports: NewDependencyReports = {};
+			const reports: NewDependencyReports = new Map();
 			await checkForNewDependencies(
 				"packages/app/package.json",
 				addedDependencies(dependencies),
@@ -344,7 +372,7 @@ describe("checkForNewDependencies", () => {
 				{ widget: "catalog:", sprocket: "catalog:legacy" },
 			);
 
-			expect(Object.keys(reports).sort()).toEqual(["sprocket", "widget"]);
+			expect([...reports.keys()].sort()).toEqual(["sprocket", "widget"]);
 			expect(lookups()).toEqual({
 				registry: ["widget", "sprocket"],
 				bunWhy: ["widget", "sprocket"],
@@ -392,7 +420,7 @@ describe("checkForNewDependencies", () => {
 				},
 				{ widget: "catalog:", sprocket: "catalog:" },
 			);
-			expect(reports).toEqual({});
+			expect(reports.size).toBe(0);
 			expect(registry).not.toHaveBeenCalled();
 			expect(execFile).not.toHaveBeenCalled();
 		});
@@ -424,7 +452,7 @@ describe("checkForNewDependencies", () => {
 	});
 
 	it("looks up an npm: alias's target on the registry", async () => {
-		const reports: NewDependencyReports = {};
+		const reports: NewDependencyReports = new Map();
 		await checkForNewDependencies(
 			"package.json",
 			addedDependencies({ pin: "npm:sprocket@^3.0.0" }),
@@ -447,7 +475,7 @@ describe("checkForNewDependencies", () => {
 		execFile = mockExecFile(() => ({
 			stdout: "widget@2.1.0\n  └─ app (requires ^2.0.0)\n",
 		}));
-		const reports: NewDependencyReports = {};
+		const reports: NewDependencyReports = new Map();
 
 		await checkForNewDependencies(
 			"package.json",
@@ -456,7 +484,9 @@ describe("checkForNewDependencies", () => {
 		);
 
 		expect(execFile).toHaveBeenCalledTimes(1);
-		expect(reports.widget?.bunWhySection).toContain("└─ app (requires ^2.0.0)");
+		expect(reports.get("widget")?.bunWhySection).toContain(
+			"└─ app (requires ^2.0.0)",
+		);
 	});
 
 	it("warns when bun why fails", async () => {
@@ -467,7 +497,7 @@ describe("checkForNewDependencies", () => {
 		await checkForNewDependencies(
 			"package.json",
 			addedDependencies({ widget: "^2.0.0" }),
-			{},
+			new Map(),
 		);
 		expect(globals.warn).toHaveBeenCalledTimes(1);
 		expect(globals.warn.mock.calls[0]?.[0]).toContain("bun why");
@@ -478,14 +508,14 @@ describe("checkForNewDependencies", () => {
 		execFile = mockExecFile(() => ({
 			error: { code: "ENOENT", message: "spawn bun ENOENT" },
 		}));
-		const reports: NewDependencyReports = {};
+		const reports: NewDependencyReports = new Map();
 		await checkForNewDependencies(
 			"package.json",
 			addedDependencies({ widget: "^2.0.0" }),
 			reports,
 		);
 		expect(globals.warn).not.toHaveBeenCalled();
-		expect(reports.widget?.bunWhySection).toBeUndefined();
+		expect(reports.get("widget")?.bunWhySection).toBeUndefined();
 	});
 
 	it("runs bun why in the workspace root", async () => {
@@ -496,7 +526,7 @@ describe("checkForNewDependencies", () => {
 		await checkForNewDependencies(
 			"packages/app/package.json",
 			addedDependencies({ widget: "^2.0.0" }),
-			{},
+			new Map(),
 		);
 		expect(execFile.mock.calls[0]?.[2]).toMatchObject({ cwd: "." });
 	});
@@ -505,7 +535,7 @@ describe("checkForNewDependencies", () => {
 		registry.mockImplementation(() =>
 			Promise.reject(new TypeError("fetch failed")),
 		);
-		const reports: NewDependencyReports = {};
+		const reports: NewDependencyReports = new Map();
 		await checkForNewDependencies(
 			"package.json",
 			addedDependencies({ widget: "^2.0.0" }),
@@ -515,7 +545,7 @@ describe("checkForNewDependencies", () => {
 		expect(globals.warn.mock.calls[0]?.[0]).toContain(
 			"Could not get info from npm on",
 		);
-		expect(reports.widget?.registrySummary.readmeSection).toBe(
+		expect(reports.get("widget")?.registrySummary.readmeSection).toBe(
 			"`[no-data-present]`",
 		);
 	});
@@ -608,7 +638,7 @@ describe("options", () => {
 		await checkPackageDiff(
 			"package.json",
 			{ version: { before: "2.3.0", after: "2.4.0" } },
-			{},
+			new Map(),
 			{ disableCheckForRelease: true },
 		);
 		expect(globals.message).not.toHaveBeenCalled();
@@ -618,12 +648,9 @@ describe("options", () => {
 	});
 
 	it("disableCheckForLockfileDiff turns off the lockfile warning", async () => {
-		await checkPackageDiff(
-			"package.json",
-			EDITED_DEPENDENCY,
-			{},
-			{ disableCheckForLockfileDiff: true },
-		);
+		await checkPackageDiff("package.json", EDITED_DEPENDENCY, new Map(), {
+			disableCheckForLockfileDiff: true,
+		});
 		expect(globals.warn).not.toHaveBeenCalled();
 		expect(globals.markdown).not.toHaveBeenCalled();
 	});
@@ -632,7 +659,7 @@ describe("options", () => {
 		await checkPackageDiff(
 			"package.json",
 			{ dependencies: { before: {}, after: {}, added: ["@types/widget"] } },
-			{},
+			new Map(),
 			{ disableCheckForTypesInDeps: true },
 		);
 		expect(globals.message).not.toHaveBeenCalled();

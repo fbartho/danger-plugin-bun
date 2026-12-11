@@ -1,9 +1,10 @@
 import type { DangerDSLType, JSONDiff, JSONDiffValue } from "danger";
-import { access, readFile } from "node:fs/promises";
+import { access } from "node:fs/promises";
 import { posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { lt, valid } from "semver";
 import { renderBunWhy, runBunWhy } from "./bunWhy";
+import { isRecord, ownValue, readJSON, restoreSide } from "./json";
 import {
 	escapePackageName,
 	fetchPackument,
@@ -46,14 +47,8 @@ export const LOCKFILE_SECTIONS = [
 	"optionalDependencies",
 	"peerDependencies",
 ];
-/** The `package.json` sections whose additions get a registry table. */
+/** The `package.json` sections whose additions get a registry table outside compact mode. */
 const NEW_DEPENDENCY_SECTIONS = ["dependencies", "devDependencies"];
-
-export const readJSON = async (path: string): Promise<unknown> =>
-	JSON.parse(await readFile(path, "utf8"));
-
-export const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
 
 const fileExists = async (path: string): Promise<boolean> => {
 	try {
@@ -142,7 +137,13 @@ export const packageDiffForCreatedFile = async (
 			value.added = Object.keys(after);
 			value.removed = [];
 		}
-		diff[key] = value;
+		// Defined, not assigned, so a `__proto__` key stays an ordinary property.
+		Object.defineProperty(diff, key, {
+			value,
+			enumerable: true,
+			writable: true,
+			configurable: true,
+		});
 	}
 	return diff;
 };
@@ -209,17 +210,11 @@ const changesCatalogs = async (
 	if (!CATALOG_KEYS.some((key) => packageJSONDiff[key])) {
 		return false;
 	}
-	// Keys missing from the diff are unchanged, so the checkout holds both sides.
 	const checkout = await readJSON(packageJSONPath).catch(() => undefined);
-	const unchanged = isRecord(checkout) ? checkout : {};
-	const before: Record<string, unknown> = {};
-	const after: Record<string, unknown> = {};
-	for (const key of CATALOG_KEYS) {
-		const change = packageJSONDiff[key];
-		before[key] = change ? change.before : unchanged[key];
-		after[key] = change ? change.after : unchanged[key];
-	}
-	return !isDeepStrictEqual(catalogsIn(before), catalogsIn(after));
+	return !isDeepStrictEqual(
+		catalogsIn(restoreSide(checkout, packageJSONDiff, "before")),
+		catalogsIn(restoreSide(checkout, packageJSONDiff, "after")),
+	);
 };
 
 /** Warns when dependencies change but the workspace's `bun.lock` does not. */
@@ -254,7 +249,7 @@ export const findNewDependencies = (packageJSONDiff: JSONDiff): string[] =>
 const specifierFor = (packageJSONDiff: JSONDiff, name: string): unknown => {
 	for (const section of NEW_DEPENDENCY_SECTIONS) {
 		const after: unknown = packageJSONDiff[section]?.after;
-		if (isRecord(after) && name in after) {
+		if (isRecord(after) && Object.hasOwn(after, name)) {
 			return after[name];
 		}
 	}
@@ -271,14 +266,14 @@ export const catalogEntryIn = (
 	name: string,
 	specifier: string,
 ): unknown => {
-	const named = isRecord(catalogs?.catalogs) ? catalogs.catalogs : {};
+	const named = catalogs?.catalogs;
 	const catalogName = specifier.slice("catalog:".length) || "default";
 	const candidates =
 		catalogName === "default"
-			? [catalogs?.catalog, named.default]
-			: [named[catalogName]];
+			? [catalogs?.catalog, ownValue(named, "default")]
+			: [ownValue(named, catalogName)];
 	for (const catalog of candidates) {
-		if (isRecord(catalog) && name in catalog) {
+		if (isRecord(catalog) && Object.hasOwn(catalog, name)) {
 			return catalog[name];
 		}
 	}
@@ -337,11 +332,10 @@ export interface NewDependencyReport {
 }
 
 /** New-dependency reports keyed by package name, shared across every checked `package.json`. */
-export type NewDependencyReports = Record<string, NewDependencyReport>;
+export type NewDependencyReports = Map<string, NewDependencyReport>;
 
-/** What compact mode shows for a dependency new to its workspace. */
+/** What compact mode shows for a registry package new to its workspace. */
 export interface CompactReport {
-	registryName: string;
 	addedIn: AddedIn[];
 	/** Missing when the registry lookup failed. */
 	packument?: Packument;
@@ -349,14 +343,13 @@ export interface CompactReport {
 	bunWhy?: { directory: string; output: string };
 }
 
-/** Compact mode's reports, shared across every checked `package.json`. */
+/** Compact mode's reports, shared across every checked `package.json` and keyed by registry name. */
 export interface CompactCollector {
 	/** Whether the workspace holding `packageJSONPath` declared `registryName` before the pull request. */
 	isReused: (packageJSONPath: string, registryName: string) => Promise<boolean>;
-	/** Keyed by dependency name. */
-	reports: Record<string, CompactReport>;
-	/** The `package.json` paths that add each reused dependency, keyed by dependency name. */
-	reused: Record<string, { registryName: string; usedIn: string[] }>;
+	reports: Map<string, CompactReport>;
+	/** The `package.json` paths that add each reused package. */
+	reused: Map<string, string[]>;
 }
 
 interface Registry {
@@ -365,32 +358,36 @@ interface Registry {
 }
 
 const collectCompact = async (
-	packageJSONPath: string,
-	name: string,
 	registryName: string,
 	addedIn: AddedIn,
 	collector: CompactCollector,
 	registry: Registry,
 ): Promise<void> => {
-	if (await collector.isReused(packageJSONPath, registryName)) {
-		const reused = (collector.reused[name] ??= { registryName, usedIn: [] });
-		reused.usedIn.push(packageJSONPath);
+	const { path } = addedIn;
+	if (await collector.isReused(path, registryName)) {
+		const usedIn = collector.reused.get(registryName) ?? [];
+		collector.reused.set(registryName, usedIn);
+		if (!usedIn.includes(path)) {
+			usedIn.push(path);
+		}
 		return;
 	}
-	const existing = collector.reports[name];
+	const existing = collector.reports.get(registryName);
 	if (existing) {
-		existing.addedIn.push(addedIn);
+		if (!existing.addedIn.some((entry) => entry.path === path)) {
+			existing.addedIn.push(addedIn);
+		}
 		return;
 	}
-	const report: CompactReport = { registryName, addedIn: [addedIn] };
-	collector.reports[name] = report;
+	const report: CompactReport = { addedIn: [addedIn] };
+	collector.reports.set(registryName, report);
 
 	report.packument = await fetchPackument(registryName, registry);
 	if (!report.packument) {
 		warn(`Could not get info from npm on ${packageLink(registryName)}`);
 	}
 
-	const directory = posix.dirname(await findLockfilePath(packageJSONPath));
+	const directory = posix.dirname(await findLockfilePath(path));
 	const bunWhy = await runBunWhy(registryName, directory);
 	if (bunWhy.status === "ok") {
 		report.bunWhy = { directory, output: bunWhy.output };
@@ -398,6 +395,60 @@ const collectCompact = async (
 		warn(
 			`Could not get info from <code>bun why</code> on ${packageLink(registryName)}`,
 		);
+	}
+};
+
+/** The registry name a dependency resolves to, with the catalog entry a `catalog:` specifier refers to. */
+const resolveDependency = async (
+	packageJSONPath: string,
+	name: string,
+	specifier: unknown,
+): Promise<{ registryName?: string; catalogEntry?: unknown }> => {
+	const isCatalog =
+		typeof specifier === "string" && specifier.startsWith("catalog:");
+	const catalogEntry = isCatalog
+		? await catalogEntryFor(packageJSONPath, name, specifier)
+		: undefined;
+	// A catalog entry that can't be found falls back to the dependency's own name.
+	const registryName = registryNameFor(
+		name,
+		isCatalog ? catalogEntry : specifier,
+	);
+	return { registryName, catalogEntry };
+};
+
+/** Collects every registry dependency added to any section `bun.lock` records, keyed by registry name. */
+const collectCompactAdditions = async (
+	packageJSONPath: string,
+	packageJSONDiff: JSONDiff,
+	collector: CompactCollector,
+	registry: Registry,
+): Promise<void> => {
+	for (const section of LOCKFILE_SECTIONS) {
+		const change = packageJSONDiff[section];
+		for (const name of (change?.added ?? []) as string[]) {
+			const specifier = ownValue(change?.after, name);
+			const { registryName, catalogEntry } = await resolveDependency(
+				packageJSONPath,
+				name,
+				specifier,
+			);
+			if (!registryName) {
+				continue;
+			}
+			await collectCompact(
+				registryName,
+				{
+					path: packageJSONPath,
+					name,
+					specifier: typeof specifier === "string" ? specifier : undefined,
+					catalogEntry:
+						typeof catalogEntry === "string" ? catalogEntry : undefined,
+				},
+				collector,
+				registry,
+			);
+		}
 	}
 };
 
@@ -413,38 +464,23 @@ export const checkForNewDependencies = async (
 	registryAuthToken?: string,
 	compact?: CompactCollector,
 ): Promise<void> => {
+	if (compact) {
+		await collectCompactAdditions(packageJSONPath, packageJSONDiff, compact, {
+			url: registryURL,
+			authToken: registryAuthToken,
+		});
+		return;
+	}
 	for (const name of findNewDependencies(packageJSONDiff)) {
-		const specifier = specifierFor(packageJSONDiff, name);
-		const isCatalog =
-			typeof specifier === "string" && specifier.startsWith("catalog:");
-		const catalogEntry = isCatalog
-			? await catalogEntryFor(packageJSONPath, name, specifier)
-			: undefined;
-		// A catalog entry that can't be found falls back to the dependency's own name.
-		const registryName = registryNameFor(
+		const { registryName } = await resolveDependency(
+			packageJSONPath,
 			name,
-			isCatalog ? catalogEntry : specifier,
+			specifierFor(packageJSONDiff, name),
 		);
 		if (!registryName) {
 			continue;
 		}
-		if (compact) {
-			await collectCompact(
-				packageJSONPath,
-				name,
-				registryName,
-				{
-					path: packageJSONPath,
-					specifier: typeof specifier === "string" ? specifier : undefined,
-					catalogEntry:
-						typeof catalogEntry === "string" ? catalogEntry : undefined,
-				},
-				compact,
-				{ url: registryURL, authToken: registryAuthToken },
-			);
-			continue;
-		}
-		const existing = reports[name];
+		const existing = reports.get(name);
 		if (existing) {
 			existing.usedIn.push(packageJSONPath);
 			continue;
@@ -454,7 +490,7 @@ export const checkForNewDependencies = async (
 			// Posted as-is when the registry lookup fails.
 			registrySummary: { rows: [[]], readmeSection: "`[no-data-present]`" },
 		};
-		reports[name] = report;
+		reports.set(name, report);
 
 		const summary = await fetchRegistrySummary(name, registryName, {
 			url: registryURL,

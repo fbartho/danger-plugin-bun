@@ -9,6 +9,8 @@ import {
 import type { JSONDiff } from "danger";
 import bun, { type Options } from "./index";
 import {
+	dangerJSONDiff,
+	dangerStructuredDiff,
 	enterCheckout,
 	installDangerGlobals,
 	mockExecFile,
@@ -164,16 +166,11 @@ describe("compact mode", () => {
 	])(
 		"treats a catalog entry %s as reused only when it predates the pull request",
 		async (_where, workspaces, topLevelCatalog) => {
-			const catalog = { widget: "^2.0.0", sprocket: "^3.0.0" };
-			const catalogChange = {
-				before: { widget: "^2.0.0" },
-				after: catalog,
-				added: ["sprocket"],
-				removed: [],
-			};
-			const root = topLevelCatalog
-				? { workspaces, catalog }
-				: { workspaces: { ...(workspaces as object), catalog } };
+			const rootWith = (catalog: object) =>
+				topLevelCatalog
+					? { workspaces, catalog }
+					: { workspaces: { ...(workspaces as object), catalog } };
+			const root = rootWith({ widget: "^2.0.0", sprocket: "^3.0.0" });
 			await runCompact(
 				{
 					"package.json": root,
@@ -182,12 +179,10 @@ describe("compact mode", () => {
 					},
 				},
 				{
-					// Danger nests a change one level above the changed entry.
-					"package.json": topLevelCatalog
-						? { catalog: catalogChange }
-						: ({
-								workspaces: { catalog: catalogChange },
-							} as unknown as JSONDiff),
+					"package.json": await dangerJSONDiff(
+						rootWith({ widget: "^2.0.0" }),
+						root,
+					),
 					"packages/app/package.json": added({
 						widget: "catalog:",
 						sprocket: "catalog:",
@@ -300,6 +295,204 @@ describe("compact mode", () => {
 		);
 	});
 
+	it("reads members from the workspaces patterns before the pull request", async () => {
+		const root = { workspaces: ["packages/*", "tools/*"] };
+		await runCompact(
+			{
+				"package.json": root,
+				"tools/legacy/package.json": { dependencies: { widget: "^1.0.0" } },
+				"packages/app/package.json": { dependencies: { widget: "^2.0.0" } },
+			},
+			{
+				"package.json": await dangerJSONDiff(
+					{ workspaces: ["packages/*"] },
+					root,
+				),
+				"packages/app/package.json": added({ widget: "^2.0.0" }),
+			},
+		);
+		expect(warnings()).toEqual([
+			`${WIDGET_LINK} is new to this workspace, added to <code>packages/app/package.json</code>.`,
+		]);
+	});
+
+	it("classifies a package.json the patterns exclude against its own declarations", async () => {
+		await runCompact(
+			{
+				"package.json": { workspaces: ["packages/*", "!packages/sandbox"] },
+				"packages/app/package.json": { dependencies: { widget: "^2.0.0" } },
+				"packages/sandbox/package.json": {
+					dependencies: { widget: "^2.0.0" },
+				},
+			},
+			{ "packages/sandbox/package.json": added({ widget: "^2.0.0" }) },
+		);
+		expect(warnings()).toEqual([
+			`${WIDGET_LINK} is new to this workspace, added to <code>packages/sandbox/package.json</code>.`,
+		]);
+	});
+
+	describe("a package.json missing from the checkout", () => {
+		const OLD = { name: "old", dependencies: { widget: "^2.0.0" } };
+		const header = (to: string) =>
+			`diff --git a/packages/old/package.json b/${to}\n`;
+
+		it("counts a deleted one's declarations as before the pull request", async () => {
+			globals.danger.git.deleted_files = ["packages/old/package.json"];
+			globals.danger.git.structuredDiffForFile = (path) =>
+				dangerStructuredDiff(
+					`${header("packages/old/package.json")}deleted file mode 100644\nindex 1111111..0000000\n--- a/packages/old/package.json\n+++ /dev/null\n@@ -1 +0,0 @@\n-${JSON.stringify(OLD)}\n\\ No newline at end of file\n`,
+					path,
+				);
+			await runCompact(
+				{
+					"package.json": { workspaces: ["packages/*"] },
+					"packages/app/package.json": { dependencies: { widget: "^2.0.0" } },
+				},
+				{ "packages/app/package.json": added({ widget: "^2.0.0" }) },
+			);
+			expect(warnings()).toEqual([]);
+			expect(markdowns()).toEqual([
+				`Reused dependencies: ${WIDGET_LINK} in <code>packages/app/package.json</code>`,
+			]);
+		});
+
+		const NEW = {
+			name: "new",
+			dependencies: { widget: "^2.0.0", sprocket: "^3.0.0" },
+		};
+		const rename = `${header("packages/new/package.json")}similarity index 100%\nrename from packages/old/package.json\nrename to packages/new/package.json\n`;
+		it.each([
+			["a pure rename", OLD, rename, []],
+			[
+				"an edited rename",
+				NEW,
+				`${rename.replace("100%", "60%")}index 1111111..2222222 100644\n--- a/packages/old/package.json\n+++ b/packages/new/package.json\n@@ -1 +1 @@\n-${JSON.stringify(OLD)}\n\\ No newline at end of file\n+${JSON.stringify(NEW)}\n\\ No newline at end of file\n`,
+				[
+					`${SPROCKET_LINK} is new to this workspace, added to <code>packages/new/package.json</code>.`,
+				],
+			],
+		])(
+			"counts the base of %s as before the pull request",
+			async (_case, head, diff, expected) => {
+				globals.danger.git.structuredDiffForFile = (path) =>
+					dangerStructuredDiff(diff, path);
+				await runCompact(
+					{
+						"package.json": { workspaces: ["packages/*"] },
+						"packages/new/package.json": head,
+					},
+					// Danger reads a renamed file's base at its new path, so every value is new.
+					{ "packages/new/package.json": await dangerJSONDiff({}, head) },
+				);
+				expect(warnings()).toEqual(expected);
+				expect(markdowns().at(-1)).toBe(
+					`Reused dependencies: ${WIDGET_LINK} in <code>packages/new/package.json</code>`,
+				);
+			},
+		);
+	});
+
+	it("groups additions by registry package, not by the name in package.json", async () => {
+		await runCompact(
+			{
+				"package.json": { workspaces: ["packages/*"] },
+				"packages/a/package.json": {
+					dependencies: { pin: "npm:widget@^2.0.0" },
+				},
+				"packages/b/package.json": {
+					dependencies: { pin: "npm:sprocket@^3.0.0", widget: "^2.0.0" },
+				},
+			},
+			{
+				"packages/a/package.json": added({ pin: "npm:widget@^2.0.0" }),
+				"packages/b/package.json": added({
+					pin: "npm:sprocket@^3.0.0",
+					widget: "^2.0.0",
+				}),
+			},
+		);
+		expect(warnings()).toEqual([
+			`${SPROCKET_LINK} is new to this workspace, added to <code>packages/b/package.json</code>.`,
+			`${WIDGET_LINK} is new to this workspace, added to <code>packages/a/package.json</code> and <code>packages/b/package.json</code>.`,
+		]);
+		expect(markdowns()).toHaveLength(2);
+		expect(markdowns()[1]).toContain(
+			"<i>Added to <code>packages/a/package.json</code> as <code>pin</code> (<code>npm:widget&#64;^2.0.0</code>), <code>packages/b/package.json</code> (<code>^2.0.0</code>)</i>",
+		);
+	});
+
+	it.each([[true], [false]])(
+		"reports dependencies named like Object.prototype members (compact: %p)",
+		async (compact) => {
+			const dependencies = JSON.parse(
+				'{"__proto__":"^1.0.0","constructor":"^1.0.0","toString":"^1.0.0"}',
+			) as Record<string, string>;
+			await runCompact(
+				{ "package.json": { dependencies } },
+				{ "package.json": added(dependencies) },
+				{ compact },
+			);
+			expect(markdowns()).toHaveLength(compact ? 3 : 4);
+			expect(warnings()).toHaveLength(compact ? 3 : 0);
+			for (const name of ["__proto__", "constructor", "toString"]) {
+				expect(markdowns().join("\n")).toContain(`>${name}</a></h2>`);
+			}
+		},
+	);
+
+	it("treats additions to optionalDependencies and peerDependencies as new-dependency candidates", async () => {
+		const section = (after: Record<string, string>) => ({
+			before: {},
+			after,
+			added: Object.keys(after),
+			removed: [],
+		});
+		const manifest = {
+			optionalDependencies: { widget: "^2.0.0" },
+			peerDependencies: { sprocket: "^3.0.0" },
+			devDependencies: { sprocket: "^3.0.0" },
+		};
+		const diff: JSONDiff = {
+			optionalDependencies: section(manifest.optionalDependencies),
+			peerDependencies: section(manifest.peerDependencies),
+			devDependencies: section(manifest.devDependencies),
+		};
+		await runCompact({ "package.json": manifest }, { "package.json": diff });
+		expect(warnings()).toEqual([
+			`${SPROCKET_LINK} is new to this workspace, added to <code>package.json</code>.`,
+			`${WIDGET_LINK} is new to this workspace, added to <code>package.json</code>.`,
+		]);
+		expect(markdowns()).toHaveLength(2);
+		expect(markdowns()[0]).toContain(
+			"<i>Added to <code>package.json</code> (<code>^3.0.0</code>)</i>",
+		);
+	});
+
+	it("keeps registry prose on one line with no live mention", async () => {
+		registry.mockImplementation(() =>
+			Promise.resolve(
+				Response.json({
+					description: "Draws\n\n@org/team <b>",
+					author: "Mallory\r\n\r\n@org/admins",
+					license: "MIT\n\n@org/legal",
+				}),
+			),
+		);
+		await runCompact(
+			{ "package.json": { dependencies: { widget: "^2.0.0" } } },
+			{ "package.json": added({ widget: "^2.0.0" }) },
+		);
+		const table = markdowns()[0] ?? "";
+		expect(table).toContain(
+			"<b>Description:</b> <wbr/>Draws &#64;org/team &lt;b&gt;",
+		);
+		expect(table).toContain("<b>Author:</b> <wbr/>Mallory &#64;org/admins");
+		expect(table).toContain("<b>License:</b> <wbr/>MIT &#64;org/legal");
+		expect(table).not.toContain("@org");
+		expect(table).not.toMatch(/\n\s*\n/);
+	});
+
 	describe("install tree", () => {
 		const WORKSPACE = {
 			"package.json": { workspaces: ["packages/*"] },
@@ -343,14 +536,37 @@ describe("compact mode", () => {
 			);
 		});
 
-		it("leaves the row out for output it does not recognize", async () => {
-			bunWhyAnswers(
-				"widget@2.1.0\n  └─ gear@1.0.0 (requires ^2.0.0)\n  │  └─ app@workspace\n",
-			);
-			await runCompact(WORKSPACE, ADD_TO_APP);
-			expect(markdowns()[0]).not.toContain("Install tree");
-			expect(warnings()).toHaveLength(1);
-		});
+		it.each([
+			[
+				"a nested tree line",
+				"widget@2.1.0\n  └─ gear@1.0.0 (requires ^2.0.0)\n  │  └─ fixture (requires ^2.0.0)",
+			],
+			["a token that is not a package", "widget@2.1.0\n  └─ ??? (requires ^2)"],
+			[
+				"a tree truncated after ├─",
+				"widget@2.1.0\n  ├─ fixture (requires ^2.0.0)",
+			],
+			[
+				"a malformed second version header",
+				"widget@2.1.0\n  └─ fixture (requires ^2.0.0)\n\nwidget@???\n  └─ gear@1.0.0 (requires ^1)",
+			],
+		])(
+			"leaves the row out for %s, even when only the adding package is listed",
+			async (_case, output) => {
+				bunWhyAnswers(output);
+				await runCompact(
+					{
+						"package.json": {
+							name: "fixture",
+							dependencies: { widget: "^2.0.0" },
+						},
+					},
+					{ "package.json": added({ widget: "^2.0.0" }) },
+				);
+				expect(markdowns()[0]).not.toContain("Install tree");
+				expect(warnings()).toHaveLength(1);
+			},
+		);
 
 		it("leaves the row out and warns when bun why fails", async () => {
 			execFile.mockRestore();
