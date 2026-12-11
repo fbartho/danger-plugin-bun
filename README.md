@@ -46,6 +46,11 @@ bun({
 	disableCheckForNewDependencies: false,
 	disableCheckForLockfileDiff: false,
 	disableCheckForTypesInDeps: false,
+
+	// Report only dependencies new to the workspace, each with a short table; see Compact mode.
+	compact: false,
+	// The Danger call naming each new dependency in compact mode: "message", "warn", or "fail".
+	newDependencyLevel: "warn",
 });
 ```
 
@@ -70,6 +75,31 @@ A change to the catalogs Bun reads counts as a dependency change for `checkForLo
 ### `bun why`
 
 `bun why --top <name>` runs in the lockfile's directory, and its output appears under each table. When no `bun` binary is available the section is left out without a warning; when `bun why` fails the plugin warns.
+
+### Compact mode
+
+With `compact: true`, `checkForNewDependencies` separates the dependencies a pull request adds into new and reused ones.
+
+A dependency is reused when, before the pull request, a `package.json` in its workspace declared it in `dependencies`, `devDependencies`, `optionalDependencies`, or `peerDependencies`, or the workspace root's catalogs held an entry for it. Otherwise it is new.
+
+- The workspace is the root `package.json` and the members its `workspaces` patterns match, minus those a `!` pattern matches. Outside any workspace, a `package.json` is compared with its own declarations.
+- The state before the pull request is the checkout with Danger's diff of each created or modified `package.json` undone, so a dependency moved from one package to another is reused. A deleted `package.json` is not counted.
+- Names compare by the registry package, so an `npm:` alias matches its target.
+
+Each new dependency gets a Danger call at `newDependencyLevel` (`warn` by default) naming it and each `package.json` that adds it, and a table:
+
+| Row                                 | Shows                                                                                                                                                                                                                                                        |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Name                                | Linked to its homepage, with each `package.json` that adds it and the specifier; a `catalog:` specifier also shows its catalog entry                                                                                                                         |
+| Description                         |                                                                                                                                                                                                                                                              |
+| Author and License                  | `NO LICENSE FOUND` when no version declares one                                                                                                                                                                                                              |
+| Created and Updated                 |                                                                                                                                                                                                                                                              |
+| Maintainers and Direct Dependencies | The dependency count links to the package's dependencies on npmjs.com                                                                                                                                                                                        |
+| Install tree                        | From `bun why --top`: "new to the install tree", or "already present via" the first dependents, ignoring the packages this pull request adds it to and optional peers. Left out when `bun why` is unavailable or prints output the plugin does not recognize |
+
+When the registry lookup fails, the table keeps only the name and install tree rows.
+
+Reused dependencies share one line, `Reused dependencies: <name> in <path>; …`, with no table.
 
 ### New `package.json` files
 
