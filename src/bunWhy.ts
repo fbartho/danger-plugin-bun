@@ -57,42 +57,47 @@ export type BunWhyDependent = { relation: BunWhyRelation } & (
 	| { kind: "package"; name: string; version: string }
 );
 
-const DEPENDENT_LINE =
-	/^ {2}([├└])─ (?:(dev|peer|optional peer|optional) )?(.+?) \(requires .*\)$/;
-const PACKAGE_NAME = /^(?:@[\w.~-]+\/)?[\w.~-]+$/;
-/** Bun names a workspace's root package this way; outside a workspace it prints the root's bare name. */
-const ROOT_PACKAGE = "the root package";
-
-/** `name@version`, where the version is semver or `workspace`, or `undefined` for any other token. */
-const splitVersion = (
-	token: string,
-): { name: string; version: string } | undefined => {
-	const separator = token.lastIndexOf("@");
-	const name = token.slice(0, separator);
-	const version = token.slice(separator + 1);
-	return separator > 0 &&
-		PACKAGE_NAME.test(name) &&
-		(version === "workspace" || valid(version))
-		? { name, version }
-		: undefined;
-};
+const NAME = String.raw`(?:@[\w.~-]+\/)?[\w.~-]+`;
+const VERSION = String.raw`\d[\w.+-]*`;
+/** A version block's header: `<name>@<version>`. */
+const HEADER_LINE = new RegExp(`^(${NAME})@(${VERSION})$`);
+/**
+ * A whole dependent line: the branch, an optional relation prefix, then "the root package" (Bun's name for a
+ * workspace root), `<name>@<version>`, `<name>@workspace`, or a bare name (the root outside a workspace), then a
+ * non-empty `(requires <range>)`.
+ */
+const DEPENDENT_LINE = new RegExp(
+	String.raw`^ {2}([├└])─ (?:(optional peer|optional|dev|peer) )?(?:(the root package)|(${NAME})@(workspace|${VERSION})|(${NAME})) \(requires [^()\s][^()]*\)$`,
+);
 
 const parseDependent = (
-	relation: BunWhyRelation,
-	token: string,
+	line: string,
 	rootName: string | undefined,
-): BunWhyDependent | undefined => {
-	if (token === ROOT_PACKAGE || token === rootName) {
-		return { relation, kind: "root" };
-	}
-	const parsed = splitVersion(token);
-	if (!parsed) {
+): { dependent: BunWhyDependent; closes: boolean } | undefined => {
+	const match = DEPENDENT_LINE.exec(line);
+	if (!match) {
 		return undefined;
 	}
-	const { name, version } = parsed;
-	return version === "workspace"
-		? { relation, kind: "workspace", name }
-		: { relation, kind: "package", name, version };
+	const [, branch, prefix, rootPackage, name, version, bareName] = match;
+	const relation = (prefix ?? "dependency") as BunWhyRelation;
+	const closes = branch === "└";
+	if (rootPackage !== undefined) {
+		return { dependent: { relation, kind: "root" }, closes };
+	}
+	if (bareName !== undefined) {
+		return bareName === rootName
+			? { dependent: { relation, kind: "root" }, closes }
+			: undefined;
+	}
+	if (name === undefined || version === undefined) {
+		return undefined;
+	}
+	if (version === "workspace") {
+		return { dependent: { relation, kind: "workspace", name }, closes };
+	}
+	return valid(version)
+		? { dependent: { relation, kind: "package", name, version }, closes }
+		: undefined;
 };
 
 /**
@@ -120,27 +125,20 @@ export const parseBunWhyTop = (
 			continue;
 		}
 		if (state === "header") {
-			const header = splitVersion(line);
-			if (header?.name !== packageName || header.version === "workspace") {
+			const header = HEADER_LINE.exec(line);
+			if (header?.[1] !== packageName || !valid(header[2] ?? "")) {
 				return undefined;
 			}
 			state = "dependents";
 			continue;
 		}
-		const match = DEPENDENT_LINE.exec(line);
-		const dependent =
-			state === "dependents" && match
-				? parseDependent(
-						(match[2] ?? "dependency") as BunWhyRelation,
-						match[3] ?? "",
-						rootName,
-					)
-				: undefined;
-		if (!dependent) {
+		const parsed =
+			state === "dependents" ? parseDependent(line, rootName) : undefined;
+		if (!parsed) {
 			return undefined;
 		}
-		dependents.push(dependent);
-		if (match?.[1] === "└") {
+		dependents.push(parsed.dependent);
+		if (parsed.closes) {
 			state = "closed";
 		}
 	}

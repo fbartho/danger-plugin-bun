@@ -133,6 +133,18 @@ describe("parseBunWhyTop", () => {
 			"a dependent after the closing └─",
 			"zod@4.6.7\n  └─ a@1.0.0 (requires ^4)\n  └─ b@1.0.0 (requires ^4)",
 		],
+		["an empty requires clause", "zod@4.6.7\n  └─ app (requires )"],
+		["a missing requires clause", "zod@4.6.7\n  └─ a@1.0.0"],
+		["an unknown prefix", "zod@4.6.7\n  └─ bundled a@1.0.0 (requires ^4)"],
+		[
+			"text after the requires clause",
+			"zod@4.6.7\n  └─ a@1.0.0 (requires ^4) and more",
+		],
+		["text after a header", "zod@4.6.7 extra\n  └─ a@1.0.0 (requires ^4)"],
+		[
+			"a header version that is not semver",
+			"zod@4.x\n  └─ a@1.0.0 (requires ^4)",
+		],
 	])("rejects %s", (_case, output) => {
 		expect(parseBunWhyTop("zod", output, "app")).toBeUndefined();
 	});
