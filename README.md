@@ -83,7 +83,8 @@ With `compact: true`, `checkForNewDependencies` separates the registry packages 
 A package is reused when, before the pull request, a `package.json` in its workspace declared it in any of those sections, or the workspace root's catalogs held an entry for it. Otherwise it is new.
 
 - The workspace is the root `package.json` and the members its `workspaces` patterns selected before the pull request, minus those a `!` pattern matches. A `package.json` outside any workspace, or one the patterns exclude, is compared with its own declarations.
-- The state before the pull request is the checkout with Danger's diff of each created or modified `package.json` undone, so a dependency moved from one package to another is reused. A deleted `package.json`, or one renamed by moving its directory, counts with its contents before the pull request, rebuilt from the diff.
+- Patterns may use `*`, `**`, `?`, `[…]`, and `{a,b}`. Extglob syntax (`@(…)`, `!(…)`, `+(…)`, `*(…)`, `?(…)`) is not matched, so a package under such a pattern is compared with its own declarations, and a dependency it adds reports as new unless it already declared it.
+- The state before the pull request is the checkout with Danger's diff of each created or modified `package.json` undone, so a dependency moved from one package to another is reused. A deleted `package.json` counts with its contents before the pull request, rebuilt from the diff.
 - Packages are compared and grouped by registry name, so an `npm:` alias matches its target, and the same package added directly and through an alias gets one report.
 
 Each new package gets a Danger call at `newDependencyLevel` (`warn` by default) naming it and each `package.json` that adds it, and a table:
@@ -104,6 +105,10 @@ Reused dependencies share one line, `Reused dependencies: <name> in <path>; …`
 ### New `package.json` files
 
 Danger reports no diff for a file the pull request creates, so the plugin reads a created `package.json` from the checkout and treats every dependency in it as added.
+
+### Renamed `package.json` files
+
+Danger reads a renamed file at its new path in the base, which finds nothing, so the plugin rebuilds a renamed `package.json`'s diff from its diff hunks and the checkout. Only the dependencies the rename's edits add count as added.
 
 ## Running Danger with Bun
 
