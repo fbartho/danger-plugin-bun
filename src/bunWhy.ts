@@ -63,11 +63,11 @@ const VERSION = String.raw`\d[\w.+-]*`;
 const HEADER_LINE = new RegExp(`^(${NAME})@(${VERSION})$`);
 /**
  * A whole dependent line: the branch, an optional relation prefix, then "the root package" (Bun's name for a
- * workspace root), `<name>@<version>`, `<name>@workspace`, or a bare name (the root outside a workspace), then a
- * non-empty `(requires <range>)`.
+ * workspace root), `<name>@<version>`, `<name>@workspace`, or a bare name (the root outside a workspace), then
+ * `(requires <range>)`. Bun prints the range as written, spaces included, so it needs only one non-space character.
  */
 const DEPENDENT_LINE = new RegExp(
-	String.raw`^ {2}([├└])─ (?:(optional peer|optional|dev|peer) )?(?:(the root package)|(${NAME})@(workspace|${VERSION})|(${NAME})) \(requires [^()\s][^()]*\)$`,
+	String.raw`^ {2}([├└])─ (?:(optional peer|optional|dev|peer) )?(?:(the root package)|(${NAME})@(workspace|${VERSION})|(${NAME})) \(requires [^()]*[^()\s][^()]*\)$`,
 );
 
 const parseDependent = (

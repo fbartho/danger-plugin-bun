@@ -101,6 +101,14 @@ describe("parseBunWhyTop", () => {
 		]);
 	});
 
+	it("reads a requires clause holding the range as written, spaces included", () => {
+		expect(
+			parseBunWhyTop("zod", "zod@4.6.7\n  └─ a@1.0.0 (requires  ^4 )"),
+		).toEqual([
+			{ relation: "dependency", kind: "package", name: "a", version: "1.0.0" },
+		]);
+	});
+
 	it.each([
 		[
 			"a nested tree line",
@@ -134,6 +142,7 @@ describe("parseBunWhyTop", () => {
 			"zod@4.6.7\n  └─ a@1.0.0 (requires ^4)\n  └─ b@1.0.0 (requires ^4)",
 		],
 		["an empty requires clause", "zod@4.6.7\n  └─ app (requires )"],
+		["a whitespace-only requires clause", "zod@4.6.7\n  └─ app (requires   )"],
 		["a missing requires clause", "zod@4.6.7\n  └─ a@1.0.0"],
 		["an unknown prefix", "zod@4.6.7\n  └─ bundled a@1.0.0 (requires ^4)"],
 		[
