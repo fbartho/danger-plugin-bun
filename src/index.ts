@@ -1,5 +1,6 @@
 import type { DangerDSLType, JSONDiff } from "danger";
-import { loadBaseOnlyManifests } from "./baseManifests";
+import { loadBaseOnlyManifests, modifiedFileDiff } from "./baseManifests";
+import type { StructuredDiff, StructuredDiffSource } from "./baseManifests";
 import { checkPackageDiff, packageDiffForCreatedFile } from "./checks";
 import type { CompactCollector, NewDependencyReports, Options } from "./checks";
 import { postCompactReports } from "./compact";
@@ -19,6 +20,7 @@ declare function markdown(message: string): void;
 
 const packageJSONDiffFor = async (
 	packageJSONPath: string,
+	structuredDiffFor: StructuredDiffSource,
 ): Promise<JSONDiff> => {
 	if (danger.git.created_files.includes(packageJSONPath)) {
 		try {
@@ -29,7 +31,9 @@ const packageJSONDiffFor = async (
 			}
 		}
 	}
-	return danger.git.JSONDiffForFile(packageJSONPath);
+	return modifiedFileDiff(packageJSONPath, structuredDiffFor, (path) =>
+		danger.git.JSONDiffForFile(path),
+	);
 };
 
 const postNewDependencyReports = (reports: NewDependencyReports): void => {
@@ -62,11 +66,21 @@ export default async function bun(options: Options = {}): Promise<void> {
 		? [options.pathToPackageJSON]
 		: changedPaths;
 
+	const structuredDiffs = new Map<string, Promise<StructuredDiff | null>>();
+	const structuredDiffFor: StructuredDiffSource = (path) => {
+		let diff = structuredDiffs.get(path);
+		if (!diff) {
+			diff = danger.git.structuredDiffForFile(path).catch(() => null);
+			structuredDiffs.set(path, diff);
+		}
+		return diff;
+	};
+
 	const diffs = new Map<string, Promise<JSONDiff>>();
 	const diffFor = (path: string): Promise<JSONDiff> => {
 		let diff = diffs.get(path);
 		if (!diff) {
-			diff = packageJSONDiffFor(path);
+			diff = packageJSONDiffFor(path, structuredDiffFor);
 			diffs.set(path, diff);
 		}
 		return diff;
@@ -77,8 +91,7 @@ export default async function bun(options: Options = {}): Promise<void> {
 		(baseOnly ??= loadBaseOnlyManifests({
 			deletedPaths: danger.git.deleted_files.filter(isPackageJSON),
 			modifiedPaths: modified_files.filter(isPackageJSON),
-			diffFor,
-			structuredDiffFor: (path) => danger.git.structuredDiffForFile(path),
+			structuredDiffFor,
 		}));
 
 	const reports: NewDependencyReports = new Map();

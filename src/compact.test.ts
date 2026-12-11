@@ -361,35 +361,47 @@ describe("compact mode", () => {
 			name: "new",
 			dependencies: { widget: "^2.0.0", sprocket: "^3.0.0" },
 		};
-		const rename = `${header("packages/new/package.json")}similarity index 100%\nrename from packages/old/package.json\nrename to packages/new/package.json\n`;
+		const NEW_PATH = "packages/new/package.json";
+		const hunk = `@@ -1 +1 @@\n-${JSON.stringify(OLD)}\n\\ No newline at end of file\n+${JSON.stringify(NEW)}\n\\ No newline at end of file\n`;
+		/** A real `git diff` names the base path, as Danger's local platform parses it. */
+		const LOCAL_DIFF = `${header(NEW_PATH)}similarity index 60%\nrename from packages/old/package.json\nrename to ${NEW_PATH}\nindex 1111111..2222222 100644\n--- a/packages/old/package.json\n+++ b/${NEW_PATH}\n${hunk}`;
+		/** Danger's GitHub platform builds its diff from the files API, naming only the new path. */
+		const GITHUB_DIFF = `\ndiff --git a/${NEW_PATH} b/${NEW_PATH}\n 0\n--- a/${NEW_PATH}\n+++ b/${NEW_PATH}\n${hunk}`;
+		const RENAME_TIMEOUT_MILLISECONDS = 500;
+
 		it.each([
-			["a pure rename", OLD, rename, []],
-			[
-				"an edited rename",
-				NEW,
-				`${rename.replace("100%", "60%")}index 1111111..2222222 100644\n--- a/packages/old/package.json\n+++ b/packages/new/package.json\n@@ -1 +1 @@\n-${JSON.stringify(OLD)}\n\\ No newline at end of file\n+${JSON.stringify(NEW)}\n\\ No newline at end of file\n`,
-				[
-					`${SPROCKET_LINK} is new to this workspace, added to <code>packages/new/package.json</code>.`,
-				],
-			],
+			["Danger's local platform", true, LOCAL_DIFF],
+			["Danger's local platform", false, LOCAL_DIFF],
+			["GitHub", true, GITHUB_DIFF],
+			["GitHub", false, GITHUB_DIFF],
 		])(
-			"counts the base of %s as before the pull request",
-			async (_case, head, diff, expected) => {
+			"reads a renamed package.json from its hunks on %s (compact: %p)",
+			async (_platform, compact, diff) => {
 				globals.danger.git.structuredDiffForFile = (path) =>
 					dangerStructuredDiff(diff, path);
-				await runCompact(
-					{
-						"package.json": { workspaces: ["packages/*"] },
-						"packages/new/package.json": head,
-					},
-					// Danger reads a renamed file's base at its new path, so every value is new.
-					{ "packages/new/package.json": await dangerJSONDiff({}, head) },
-				);
-				expect(warnings()).toEqual(expected);
-				expect(markdowns().at(-1)).toBe(
-					`Reused dependencies: ${WIDGET_LINK} in <code>packages/new/package.json</code>`,
-				);
+				const emptyBase = await dangerJSONDiff({}, NEW);
+				await writeFiles({
+					"package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+					[NEW_PATH]: JSON.stringify(NEW),
+				});
+				globals.danger.git.modified_files = [NEW_PATH];
+				// Danger's local platform never settles a read of the new path at the base.
+				globals.danger.git.JSONDiffForFile = () =>
+					diff === LOCAL_DIFF
+						? new Promise<JSONDiff>(() => {})
+						: Promise.resolve(emptyBase);
+				await bun({ compact, disableCheckForLockfileDiff: true });
+
+				const output = markdowns().join("\n");
+				expect(output).toContain(">sprocket</a></h2>");
+				expect(output).not.toContain(">widget</a></h2>");
+				if (compact) {
+					expect(warnings()).toEqual([
+						`${SPROCKET_LINK} is new to this workspace, added to <code>${NEW_PATH}</code>.`,
+					]);
+				}
 			},
+			RENAME_TIMEOUT_MILLISECONDS,
 		);
 	});
 
@@ -542,6 +554,7 @@ describe("compact mode", () => {
 				"widget@2.1.0\n  └─ gear@1.0.0 (requires ^2.0.0)\n  │  └─ fixture (requires ^2.0.0)",
 			],
 			["a token that is not a package", "widget@2.1.0\n  └─ ??? (requires ^2)"],
+			["an empty requires clause", "widget@2.1.0\n  └─ fixture (requires )"],
 			[
 				"a tree truncated after ├─",
 				"widget@2.1.0\n  ├─ fixture (requires ^2.0.0)",

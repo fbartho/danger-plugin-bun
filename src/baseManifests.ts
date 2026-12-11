@@ -1,6 +1,7 @@
-import type { DangerDSLType, JSONDiff } from "danger";
+import type { DangerDSLType, JSONDiff, JSONDiffValue } from "danger";
 import { readFile } from "node:fs/promises";
-import { missingAtBase } from "./json";
+import { isDeepStrictEqual } from "node:util";
+import { isRecord, missingAtBase, ownValue } from "./json";
 
 export type StructuredDiff = NonNullable<
 	Awaited<ReturnType<DangerDSLType["git"]["structuredDiffForFile"]>>
@@ -59,35 +60,145 @@ const parseJSON = (text: string | undefined): unknown => {
 	}
 };
 
+/** Danger's `structuredDiffForFile`, settling `null` when it fails. */
+export type StructuredDiffSource = (
+	path: string,
+) => Promise<StructuredDiff | null>;
+
+/**
+ * A rename, as a structured diff whose base path differs from the file's path. Danger's local platform prefixes every
+ * base path with its diff command's arguments, so there every modified file reads as renamed.
+ */
+const isRenamed = (path: string, diff: StructuredDiff | null): boolean =>
+	diff?.fromPath !== undefined && diff.fromPath !== path;
+
+const baseOf = async (
+	path: string,
+	diff: StructuredDiff,
+): Promise<{ head: unknown; base: unknown } | undefined> => {
+	const headText = await readFile(path, "utf8").catch(() => undefined);
+	if (headText === undefined) {
+		return undefined;
+	}
+	return {
+		head: parseJSON(headText),
+		base: parseJSON(reverseApply(headText, diff.chunks)),
+	};
+};
+
+/** The containers Danger diffs by key or element, with a missing side as an empty container of the other's kind. */
+const addedAndRemoved = (
+	before: unknown,
+	after: unknown,
+): { added: unknown[]; removed: unknown[] } | undefined => {
+	if (Array.isArray(before ?? after) && Array.isArray(after ?? before)) {
+		const beforeItems = (before ?? []) as unknown[];
+		const afterItems = (after ?? []) as unknown[];
+		return {
+			added: afterItems.filter((item) => !beforeItems.includes(item)),
+			removed: beforeItems.filter((item) => !afterItems.includes(item)),
+		};
+	}
+	if (isRecord(before ?? after) && isRecord(after ?? before)) {
+		const beforeKeys = Object.keys(before ?? {});
+		const afterKeys = Object.keys(after ?? {});
+		return {
+			added: afterKeys.filter((key) => !beforeKeys.includes(key)),
+			removed: beforeKeys.filter((key) => !afterKeys.includes(key)),
+		};
+	}
+	return undefined;
+};
+
+/** A diff of two `package.json` values in Danger's `JSONDiff` shape, one entry per changed top-level key. */
+export const jsonDiffOf = (before: unknown, after: unknown): JSONDiff => {
+	const diff: JSONDiff = {};
+	const keys = new Set([
+		...Object.keys(isRecord(before) ? before : {}),
+		...Object.keys(isRecord(after) ? after : {}),
+	]);
+	for (const key of keys) {
+		const beforeValue = ownValue(before, key);
+		const afterValue = ownValue(after, key);
+		if (isDeepStrictEqual(beforeValue, afterValue)) {
+			continue;
+		}
+		const value: JSONDiffValue = {
+			before: beforeValue ?? null,
+			after: afterValue ?? null,
+			...addedAndRemoved(beforeValue, afterValue),
+		};
+		// Defined, not assigned, so a `__proto__` key stays an ordinary property.
+		Object.defineProperty(diff, key, {
+			value,
+			enumerable: true,
+			writable: true,
+			configurable: true,
+		});
+	}
+	return diff;
+};
+
+/**
+ * The diff of a renamed `package.json`, from its hunks and the checkout. A base the hunks cannot rebuild counts as
+ * empty, so every dependency reads as added.
+ */
+const renamedFileDiff = async (
+	path: string,
+	diff: StructuredDiff,
+): Promise<JSONDiff> => {
+	const contents = await baseOf(path, diff);
+	if (!contents || contents.head === undefined) {
+		return {};
+	}
+	return jsonDiffOf(contents.base ?? {}, contents.head);
+};
+
+/**
+ * The diff of a modified `package.json`. Danger's `JSONDiffForFile` reads a renamed file at its new path in the base,
+ * which never settles on Danger's local platform and reads as empty on GitHub, so a rename's diff comes from its
+ * hunks instead: one `structuredDiffForFile` reports with a different base path, or one whose `JSONDiffForFile`
+ * shows it missing at the base.
+ */
+export const modifiedFileDiff = async (
+	path: string,
+	structuredDiffFor: StructuredDiffSource,
+	jsonDiffFor: (path: string) => Promise<JSONDiff>,
+): Promise<JSONDiff> => {
+	const structured = await structuredDiffFor(path);
+	if (structured && isRenamed(path, structured)) {
+		return renamedFileDiff(path, structured);
+	}
+	const diff = await jsonDiffFor(path);
+	return structured && missingAtBase(diff)
+		? renamedFileDiff(path, structured)
+		: diff;
+};
+
 /** What {@link loadBaseOnlyManifests} reads from Danger. */
 export interface BaseManifestSource {
 	/** `package.json` paths the pull request deletes. */
 	deletedPaths: readonly string[];
 	/** `package.json` paths the pull request modifies, which include a renamed file's new path. */
 	modifiedPaths: readonly string[];
-	diffFor: (path: string) => Promise<JSONDiff>;
-	structuredDiffFor: (path: string) => Promise<StructuredDiff | null>;
+	structuredDiffFor: StructuredDiffSource;
 }
 
 /**
  * The base contents of `package.json` files missing from the checkout, keyed by their base path: each deleted one,
- * and each one renamed away. Danger reports a rename under its new path only, with a diff against an empty base, so
- * a modified file whose diff shows it missing at the base is checked for a rename. Contents come from the diff
- * hunks alone, because Danger's local platform never settles a content read for a file missing at one side; a file
- * whose base cannot be rebuilt is left out.
+ * and each one renamed away whose structured diff names its base path. Contents come from the diff hunks alone,
+ * because Danger's local platform never settles a content read for a file missing at one side; a file whose base
+ * cannot be rebuilt is left out.
  */
 export const loadBaseOnlyManifests = async ({
 	deletedPaths,
 	modifiedPaths,
-	diffFor,
 	structuredDiffFor,
 }: BaseManifestSource): Promise<Map<string, unknown>> => {
 	const manifests = new Map<string, unknown>();
-	const structuredDiff = (path: string) =>
-		structuredDiffFor(path).catch(() => null);
 
 	for (const path of deletedPaths) {
-		const diff = await structuredDiff(path);
+		const diff = await structuredDiffFor(path);
 		const base = diff && parseJSON(reverseApply("", diff.chunks));
 		if (base !== undefined && base !== null) {
 			manifests.set(diff?.fromPath ?? path, base);
@@ -95,19 +206,11 @@ export const loadBaseOnlyManifests = async ({
 	}
 
 	for (const path of modifiedPaths) {
-		const jsonDiff = await diffFor(path).catch(() => undefined);
-		if (!missingAtBase(jsonDiff)) {
+		const diff = await structuredDiffFor(path);
+		if (!diff?.fromPath || !isRenamed(path, diff)) {
 			continue;
 		}
-		const diff = await structuredDiff(path);
-		if (!diff?.fromPath || diff.fromPath === path) {
-			continue;
-		}
-		const head = await readFile(path, "utf8").catch(() => undefined);
-		const base =
-			head === undefined
-				? undefined
-				: parseJSON(reverseApply(head, diff.chunks));
+		const base = (await baseOf(path, diff))?.base;
 		if (base !== undefined && base !== null) {
 			manifests.set(diff.fromPath, base);
 		}
