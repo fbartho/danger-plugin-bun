@@ -92,6 +92,24 @@ describe("fetchRegistrySummary", () => {
 		);
 	});
 
+	it("keeps registry prose on one line with no live mention", async () => {
+		servePackument({
+			description: "Draws\n\n@org/team",
+			author: { name: "Mallory\r\n\r\n@org/admins" },
+			license: "MIT\n\n@org/legal",
+			keywords: ["canvas\n\n@org/design"],
+			homepage: "https://example.com/\n\nwidget",
+		});
+		const table = (await renderFor("pkg")).split("</table>")[0] ?? "";
+		expect(table).toContain("<b>Description:</b> <wbr/>Draws &#64;org/team");
+		expect(table).toContain("<b>Author:</b> <wbr/>Mallory &#64;org/admins");
+		expect(table).toContain("<b>License:</b> <wbr/>MIT &#64;org/legal");
+		expect(table).toContain("<b>Keywords:</b> <wbr/>canvas &#64;org/design");
+		expect(table).toContain('href="https://example.com/ widget"');
+		expect(table).not.toContain("@org");
+		expect(table).not.toMatch(/\n\s*\n/);
+	});
+
 	it("marks a package with no license anywhere", async () => {
 		servePackument({
 			versions: { "1.0.0": {} },

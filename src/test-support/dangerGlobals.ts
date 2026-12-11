@@ -5,8 +5,43 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { JSONDiff } from "danger";
+import { diffToGitJSONDSL } from "danger/distribution/platforms/git/diffToGitJSONDSL";
+import { gitJSONToGitDSL } from "danger/distribution/platforms/git/gitJSONToGitDSL";
+import type { StructuredDiff } from "../baseManifests";
 
 const PACKUMENTS_DIRECTORY = join(__dirname, "..", "fixtures", "packuments");
+
+/** Danger's own `JSONDiffForFile` for a `package.json` changing from `before` to `after`. */
+export const dangerJSONDiff = (
+	before: object,
+	after: object,
+): Promise<JSONDiff> =>
+	gitJSONToGitDSL(
+		{
+			modified_files: ["package.json"],
+			created_files: [],
+			deleted_files: [],
+			commits: [],
+		},
+		{
+			baseSHA: "base",
+			headSHA: "head",
+			getFileContents: (_path, _repo, sha) =>
+				Promise.resolve(JSON.stringify(sha === "base" ? before : after)),
+		},
+	).JSONDiffForFile("package.json");
+
+/** Danger's own `structuredDiffForFile` for `path` in the unified `diff`, as GitHub's pull request diff carries it. */
+export const dangerStructuredDiff = (
+	diff: string,
+	path: string,
+): Promise<StructuredDiff | null> =>
+	gitJSONToGitDSL(diffToGitJSONDSL(diff, []), {
+		baseSHA: "base",
+		headSHA: "head",
+		getFileContents: () => Promise.resolve(""),
+		getFullDiff: () => Promise.resolve(diff),
+	}).structuredDiffForFile(path);
 
 /** Danger's `utils.sentence`: "a, b and c". */
 export const sentence = (items: string[]): string =>
@@ -17,25 +52,29 @@ export const sentence = (items: string[]): string =>
 export interface FakeGit {
 	modified_files: string[];
 	created_files: string[];
+	deleted_files: string[];
 	JSONDiffForFile: (path: string) => Promise<JSONDiff>;
+	structuredDiffForFile: (path: string) => Promise<StructuredDiff | null>;
 }
 
 /** Installs the globals Danger's runner provides, backed by mocks. */
 export const installDangerGlobals = (git: Partial<FakeGit> = {}) => {
+	const fakeGit: FakeGit = {
+		modified_files: [],
+		created_files: [],
+		deleted_files: [],
+		JSONDiffForFile: mock((_path: string) => Promise.resolve({})),
+		structuredDiffForFile: mock((_path: string) =>
+			Promise.resolve<StructuredDiff | null>(null),
+		),
+		...git,
+	};
 	const globals = {
 		message: mock((_message: string) => {}),
 		warn: mock((_message: string) => {}),
 		fail: mock((_message: string) => {}),
 		markdown: mock((_message: string) => {}),
-		danger: {
-			utils: { sentence },
-			git: {
-				modified_files: [],
-				created_files: [],
-				JSONDiffForFile: mock((_path: string) => Promise.resolve({})),
-				...git,
-			},
-		},
+		danger: { utils: { sentence }, git: fakeGit },
 	};
 	Object.assign(globalThis, globals);
 	return globals;

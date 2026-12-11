@@ -1,15 +1,17 @@
 import type { DangerDSLType, JSONDiff, JSONDiffValue } from "danger";
-import { access, readFile } from "node:fs/promises";
+import { access } from "node:fs/promises";
 import { posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { lt, valid } from "semver";
 import { renderBunWhy, runBunWhy } from "./bunWhy";
+import { isRecord, ownValue, readJSON, restoreSide } from "./json";
 import {
 	escapePackageName,
+	fetchPackument,
 	fetchRegistrySummary,
 	packageLink,
 } from "./registry";
-import type { RegistrySummary } from "./registry";
+import type { AddedIn, Packument, RegistrySummary } from "./registry";
 
 declare const danger: DangerDSLType;
 declare function message(message: string): void;
@@ -28,23 +30,25 @@ export interface Options {
 	disableCheckForNewDependencies?: boolean;
 	disableCheckForLockfileDiff?: boolean;
 	disableCheckForTypesInDeps?: boolean;
+
+	/**
+	 * Reports a dependency new to the workspace with a short table and a Danger call at `newDependencyLevel`,
+	 * and lists dependencies the workspace already declared on one line.
+	 */
+	compact?: boolean;
+	/** The Danger call naming each new dependency in compact mode; `"warn"` when unset. */
+	newDependencyLevel?: "message" | "warn" | "fail";
 }
 
 /** The `package.json` sections that `bun.lock` records. */
-const LOCKFILE_SECTIONS = [
+export const LOCKFILE_SECTIONS = [
 	"dependencies",
 	"devDependencies",
 	"optionalDependencies",
 	"peerDependencies",
 ];
-/** The `package.json` sections whose additions get a registry table. */
+/** The `package.json` sections whose additions get a registry table outside compact mode. */
 const NEW_DEPENDENCY_SECTIONS = ["dependencies", "devDependencies"];
-
-const readJSON = async (path: string): Promise<unknown> =>
-	JSON.parse(await readFile(path, "utf8"));
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
 
 const fileExists = async (path: string): Promise<boolean> => {
 	try {
@@ -80,7 +84,7 @@ const ancestorDirectories = (packageJSONPath: string): string[] => {
 };
 
 /** The directory of the nearest ancestor `package.json` that declares `workspaces`. */
-const findWorkspaceRoot = async (
+export const findWorkspaceRoot = async (
 	packageJSONPath: string,
 ): Promise<string | undefined> => {
 	for (const directory of ancestorDirectories(packageJSONPath)) {
@@ -133,7 +137,13 @@ export const packageDiffForCreatedFile = async (
 			value.added = Object.keys(after);
 			value.removed = [];
 		}
-		diff[key] = value;
+		// Defined, not assigned, so a `__proto__` key stays an ordinary property.
+		Object.defineProperty(diff, key, {
+			value,
+			enumerable: true,
+			writable: true,
+			configurable: true,
+		});
 	}
 	return diff;
 };
@@ -170,7 +180,7 @@ export const checkForTypesInDeps = (packageJSONDiff: JSONDiff): void => {
 /** The `package.json` keys that can hold the catalogs Bun reads. */
 const CATALOG_KEYS = ["workspaces", "catalog", "catalogs"];
 
-interface Catalogs {
+export interface Catalogs {
 	catalog: unknown;
 	catalogs: unknown;
 }
@@ -179,7 +189,7 @@ interface Catalogs {
  * The catalogs Bun reads from a workspace root `package.json`: from `workspaces` when it is an object holding
  * `catalog` or `catalogs`, else from the top level. Bun reads no catalogs without `workspaces`.
  */
-const catalogsIn = (packageJSON: unknown): Catalogs | undefined => {
+export const catalogsIn = (packageJSON: unknown): Catalogs | undefined => {
 	if (!isRecord(packageJSON) || packageJSON.workspaces == null) {
 		return undefined;
 	}
@@ -200,17 +210,11 @@ const changesCatalogs = async (
 	if (!CATALOG_KEYS.some((key) => packageJSONDiff[key])) {
 		return false;
 	}
-	// Keys missing from the diff are unchanged, so the checkout holds both sides.
 	const checkout = await readJSON(packageJSONPath).catch(() => undefined);
-	const unchanged = isRecord(checkout) ? checkout : {};
-	const before: Record<string, unknown> = {};
-	const after: Record<string, unknown> = {};
-	for (const key of CATALOG_KEYS) {
-		const change = packageJSONDiff[key];
-		before[key] = change ? change.before : unchanged[key];
-		after[key] = change ? change.after : unchanged[key];
-	}
-	return !isDeepStrictEqual(catalogsIn(before), catalogsIn(after));
+	return !isDeepStrictEqual(
+		catalogsIn(restoreSide(checkout, packageJSONDiff, "before")),
+		catalogsIn(restoreSide(checkout, packageJSONDiff, "after")),
+	);
 };
 
 /** Warns when dependencies change but the workspace's `bun.lock` does not. */
@@ -245,7 +249,7 @@ export const findNewDependencies = (packageJSONDiff: JSONDiff): string[] =>
 const specifierFor = (packageJSONDiff: JSONDiff, name: string): unknown => {
 	for (const section of NEW_DEPENDENCY_SECTIONS) {
 		const after: unknown = packageJSONDiff[section]?.after;
-		if (isRecord(after) && name in after) {
+		if (isRecord(after) && Object.hasOwn(after, name)) {
 			return after[name];
 		}
 	}
@@ -253,10 +257,30 @@ const specifierFor = (packageJSONDiff: JSONDiff, name: string): unknown => {
 };
 
 /**
- * The entry a `catalog:` or `catalog:<name>` specifier refers to in the workspace root's catalogs,
+ * The entry a `catalog:` or `catalog:<name>` specifier refers to in `catalogs`,
  * or `undefined` when the catalog or the entry is missing.
  * `catalog:` and `catalog:default` refer to both `catalog` and `catalogs.default`.
  */
+export const catalogEntryIn = (
+	catalogs: Catalogs | undefined,
+	name: string,
+	specifier: string,
+): unknown => {
+	const named = catalogs?.catalogs;
+	const catalogName = specifier.slice("catalog:".length) || "default";
+	const candidates =
+		catalogName === "default"
+			? [catalogs?.catalog, ownValue(named, "default")]
+			: [ownValue(named, catalogName)];
+	for (const catalog of candidates) {
+		if (isRecord(catalog) && Object.hasOwn(catalog, name)) {
+			return catalog[name];
+		}
+	}
+	return undefined;
+};
+
+/** The entry a `catalog:` specifier refers to in the workspace root's catalogs; see {@link catalogEntryIn}. */
 const catalogEntryFor = async (
 	packageJSONPath: string,
 	name: string,
@@ -269,19 +293,7 @@ const catalogEntryFor = async (
 	const rootPackageJSON = await readJSON(
 		posix.join(workspaceRoot, "package.json"),
 	).catch(() => undefined);
-	const catalogs = catalogsIn(rootPackageJSON);
-	const named = isRecord(catalogs?.catalogs) ? catalogs.catalogs : {};
-	const catalogName = specifier.slice("catalog:".length) || "default";
-	const candidates =
-		catalogName === "default"
-			? [catalogs?.catalog, named.default]
-			: [named[catalogName]];
-	for (const catalog of candidates) {
-		if (isRecord(catalog) && name in catalog) {
-			return catalog[name];
-		}
-	}
-	return undefined;
+	return catalogEntryIn(catalogsIn(rootPackageJSON), name, specifier);
 };
 
 /**
@@ -320,29 +332,155 @@ export interface NewDependencyReport {
 }
 
 /** New-dependency reports keyed by package name, shared across every checked `package.json`. */
-export type NewDependencyReports = Record<string, NewDependencyReport>;
+export type NewDependencyReports = Map<string, NewDependencyReport>;
 
-/** Collects registry and `bun why` details for each new dependency into `reports`. */
+/** What compact mode shows for a registry package new to its workspace. */
+export interface CompactReport {
+	addedIn: AddedIn[];
+	/** Missing when the registry lookup failed. */
+	packument?: Packument;
+	/** `bun why --top` output, with the directory it ran in. */
+	bunWhy?: { directory: string; output: string };
+}
+
+/** Compact mode's reports, shared across every checked `package.json` and keyed by registry name. */
+export interface CompactCollector {
+	/** Whether the workspace holding `packageJSONPath` declared `registryName` before the pull request. */
+	isReused: (packageJSONPath: string, registryName: string) => Promise<boolean>;
+	reports: Map<string, CompactReport>;
+	/** The `package.json` paths that add each reused package. */
+	reused: Map<string, string[]>;
+}
+
+interface Registry {
+	url?: string;
+	authToken?: string;
+}
+
+const collectCompact = async (
+	registryName: string,
+	addedIn: AddedIn,
+	collector: CompactCollector,
+	registry: Registry,
+): Promise<void> => {
+	const { path } = addedIn;
+	if (await collector.isReused(path, registryName)) {
+		const usedIn = collector.reused.get(registryName) ?? [];
+		collector.reused.set(registryName, usedIn);
+		if (!usedIn.includes(path)) {
+			usedIn.push(path);
+		}
+		return;
+	}
+	const existing = collector.reports.get(registryName);
+	if (existing) {
+		if (!existing.addedIn.some((entry) => entry.path === path)) {
+			existing.addedIn.push(addedIn);
+		}
+		return;
+	}
+	const report: CompactReport = { addedIn: [addedIn] };
+	collector.reports.set(registryName, report);
+
+	report.packument = await fetchPackument(registryName, registry);
+	if (!report.packument) {
+		warn(`Could not get info from npm on ${packageLink(registryName)}`);
+	}
+
+	const directory = posix.dirname(await findLockfilePath(path));
+	const bunWhy = await runBunWhy(registryName, directory);
+	if (bunWhy.status === "ok") {
+		report.bunWhy = { directory, output: bunWhy.output };
+	} else if (bunWhy.status === "failed") {
+		warn(
+			`Could not get info from <code>bun why</code> on ${packageLink(registryName)}`,
+		);
+	}
+};
+
+/** The registry name a dependency resolves to, with the catalog entry a `catalog:` specifier refers to. */
+const resolveDependency = async (
+	packageJSONPath: string,
+	name: string,
+	specifier: unknown,
+): Promise<{ registryName?: string; catalogEntry?: unknown }> => {
+	const isCatalog =
+		typeof specifier === "string" && specifier.startsWith("catalog:");
+	const catalogEntry = isCatalog
+		? await catalogEntryFor(packageJSONPath, name, specifier)
+		: undefined;
+	// A catalog entry that can't be found falls back to the dependency's own name.
+	const registryName = registryNameFor(
+		name,
+		isCatalog ? catalogEntry : specifier,
+	);
+	return { registryName, catalogEntry };
+};
+
+/** Collects every registry dependency added to any section `bun.lock` records, keyed by registry name. */
+const collectCompactAdditions = async (
+	packageJSONPath: string,
+	packageJSONDiff: JSONDiff,
+	collector: CompactCollector,
+	registry: Registry,
+): Promise<void> => {
+	for (const section of LOCKFILE_SECTIONS) {
+		const change = packageJSONDiff[section];
+		for (const name of (change?.added ?? []) as string[]) {
+			const specifier = ownValue(change?.after, name);
+			const { registryName, catalogEntry } = await resolveDependency(
+				packageJSONPath,
+				name,
+				specifier,
+			);
+			if (!registryName) {
+				continue;
+			}
+			await collectCompact(
+				registryName,
+				{
+					path: packageJSONPath,
+					name,
+					specifier: typeof specifier === "string" ? specifier : undefined,
+					catalogEntry:
+						typeof catalogEntry === "string" ? catalogEntry : undefined,
+				},
+				collector,
+				registry,
+			);
+		}
+	}
+};
+
+/**
+ * Collects registry and `bun why` details for each new dependency into `reports`,
+ * or into `compact` in compact mode.
+ */
 export const checkForNewDependencies = async (
 	packageJSONPath: string,
 	packageJSONDiff: JSONDiff,
 	reports: NewDependencyReports,
 	registryURL?: string,
 	registryAuthToken?: string,
+	compact?: CompactCollector,
 ): Promise<void> => {
+	if (compact) {
+		await collectCompactAdditions(packageJSONPath, packageJSONDiff, compact, {
+			url: registryURL,
+			authToken: registryAuthToken,
+		});
+		return;
+	}
 	for (const name of findNewDependencies(packageJSONDiff)) {
-		const specifier = specifierFor(packageJSONDiff, name);
-		const registryName = registryNameFor(
+		const { registryName } = await resolveDependency(
+			packageJSONPath,
 			name,
-			// A catalog entry that can't be found falls back to the dependency's own name.
-			typeof specifier === "string" && specifier.startsWith("catalog:")
-				? await catalogEntryFor(packageJSONPath, name, specifier)
-				: specifier,
+			specifierFor(packageJSONDiff, name),
 		);
 		if (!registryName) {
 			continue;
 		}
-		const existing = reports[name];
+		const existing = reports.get(name);
 		if (existing) {
 			existing.usedIn.push(packageJSONPath);
 			continue;
@@ -352,7 +490,7 @@ export const checkForNewDependencies = async (
 			// Posted as-is when the registry lookup fails.
 			registrySummary: { rows: [[]], readmeSection: "`[no-data-present]`" },
 		};
-		reports[name] = report;
+		reports.set(name, report);
 
 		const summary = await fetchRegistrySummary(name, registryName, {
 			url: registryURL,
@@ -385,6 +523,7 @@ export async function checkPackageDiff(
 	packageJSONDiff: JSONDiff,
 	reports: NewDependencyReports,
 	options: Options,
+	compact?: CompactCollector,
 ): Promise<void> {
 	if (!options.disableCheckForRelease) {
 		checkForRelease(packageJSONDiff);
@@ -402,6 +541,7 @@ export async function checkPackageDiff(
 			reports,
 			options.npmRegistryUrl,
 			options.npmAuthToken,
+			compact,
 		);
 	}
 }

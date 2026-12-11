@@ -1,0 +1,12 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`compact mode posts a compact table for a new dependency 1`] = `
+"<table>
+<tr><td> <h2><a href="https://example.com/widget#readme">widget</a></h2> </td><td> <i>Added to <code>package.json</code> (<code>^2.0.0</code>)</i> </td></tr>
+<tr><td colspan="2"> <b>Description:</b> <wbr/>Draws widgets on a canvas </td></tr>
+<tr><td> <b>Author:</b> <wbr/>Ada Example </td><td> <b>License:</b> <wbr/>MIT </td></tr>
+<tr><td> <b>Created:</b> <wbr/>7 years ago </td><td> <b>Updated:</b> <wbr/>2 months ago </td></tr>
+<tr><td> <b>Maintainers:</b> <wbr/>2 </td><td> <b>Direct <wbr/>Dependencies:</b> <wbr/><a href="https://www.npmjs.com/package/widget?activeTab=dependencies">2</a> </td></tr>
+<tr><td colspan="2"> <b>Install tree:</b> <wbr/>already present via <code>gear&#64;1.0.0</code> </td></tr>
+</table>"
+`;

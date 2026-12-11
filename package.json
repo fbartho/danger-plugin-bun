@@ -1,6 +1,6 @@
 {
 	"name": "danger-plugin-bun",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "Danger plugin reporting on dependency changes in Bun projects: registry details, bun why, bun.lock drift, and @types misplacement",
 	"keywords": [
 		"danger",
