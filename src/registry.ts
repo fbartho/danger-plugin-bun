@@ -33,7 +33,7 @@ interface PackumentVersion {
 }
 
 /** The fields of an npm registry packument that the table reads. */
-interface Packument {
+export interface Packument {
 	description?: string;
 	author?: string | { name?: string };
 	license?: License;
@@ -63,6 +63,10 @@ const npmPackageURL = (name: string): string =>
 
 export const packageLink = (name: string): string =>
 	`<a href='${escapeHTML(npmPackageURL(name))}'><code>${escapePackageName(name)}</code></a>`;
+
+/** Shows `name` and links to `registryName`, its `npm:` alias target. */
+export const aliasLink = (name: string, registryName: string): string =>
+	`<a href='${escapeHTML(npmPackageURL(registryName))}'><code>${escapePackageName(name)}</code></a>`;
 
 /** Lets a long URL wrap after each slash, so it cannot widen the table. */
 const wrappableURL = (url: string): string =>
@@ -137,7 +141,7 @@ export const packumentURL = (
 ): string =>
 	`${registryURL.replace(/\/+$/, "")}/${encodeURIComponent(name).replace("%40", "@")}`;
 
-const fetchPackument = async (
+export const fetchPackument = async (
 	name: string,
 	registry: RegistryAccess,
 ): Promise<Packument | undefined> => {
@@ -289,14 +293,109 @@ const renderTableCell = (cell: RegistryTableCell, usedIn: string[]): string => {
 	return `<td${attributes}> ${html} </td>`;
 };
 
+const renderTable = (rows: RegistryTableCell[][], usedIn: string[]): string => {
+	const renderedRows = rows.map(
+		(cells) =>
+			`<tr>${cells.map((cell) => renderTableCell(cell, usedIn)).join("")}</tr>`,
+	);
+	return `<table>\n${renderedRows.join("\n")}\n</table>`;
+};
+
 /** Renders a dependency's table and README section, listing the `package.json` files that add it. */
 export const renderRegistryTable = (
 	summary: RegistrySummary,
 	usedIn: string[],
-): string => {
-	const rows = summary.rows.map(
-		(cells) =>
-			`<tr>${cells.map((cell) => renderTableCell(cell, usedIn)).join("")}</tr>`,
-	);
-	return `<table>\n${rows.join("\n")}\n</table>\n${summary.readmeSection}\n`;
+): string => `${renderTable(summary.rows, usedIn)}\n${summary.readmeSection}\n`;
+
+/** A `package.json` that adds a dependency, with the specifier it adds. */
+export interface AddedIn {
+	path: string;
+	specifier?: string;
+	/** The catalog entry a `catalog:` specifier refers to. */
+	catalogEntry?: string;
+}
+
+const renderAddedIn = ({ path, specifier, catalogEntry }: AddedIn): string => {
+	if (specifier === undefined) {
+		return `<code>${escapeHTML(path)}</code>`;
+	}
+	const resolved =
+		catalogEntry === undefined
+			? ""
+			: ` → <code>${escapeHTML(catalogEntry)}</code>`;
+	return `<code>${escapeHTML(path)}</code> (<code>${escapeHTML(specifier)}</code>${resolved})`;
+};
+
+/** What the compact table shows for one new dependency. */
+export interface CompactTableInput {
+	displayName: string;
+	registryName: string;
+	/** Missing when the registry lookup failed. */
+	packument?: Packument;
+	addedIn: AddedIn[];
+	/** HTML describing where the install tree already holds the package. */
+	installTree?: string;
+}
+
+/** Renders a new dependency's compact table, leaving out the rows a missing packument cannot fill. */
+export const renderCompactTable = ({
+	displayName,
+	registryName,
+	packument,
+	addedIn,
+	installTree,
+}: CompactTableInput): string => {
+	const homepage = packument?.homepage || npmPackageURL(registryName);
+	const rows: RegistryTableCell[][] = [
+		[
+			{
+				kind: "html",
+				html: `<h2><a href="${escapeHTML(homepage)}">${escapePackageName(displayName)}</a></h2>`,
+			},
+			{
+				kind: "html",
+				html: `<i>Added to ${addedIn.map(renderAddedIn).join(", ")}</i>`,
+			},
+		],
+	];
+
+	if (packument) {
+		if (packument.description) {
+			rows.push([field("Description", escapeHTML(packument.description), 2)]);
+		}
+
+		const license = findLicense(packument);
+		rows.push([
+			field("Author", escapeHTML(authorName(packument.author) ?? "Unknown")),
+			field(
+				"License",
+				license ? escapeHTML(license) : "<b>NO LICENSE FOUND</b>",
+			),
+		]);
+
+		const created = timeAgoIfValid(packument.time?.created) ?? "Unknown";
+		const updated = timeAgoIfValid(packument.time?.modified) ?? created;
+		rows.push([field("Created", created), field("Updated", updated)]);
+
+		const latest = packument["dist-tags"]?.latest;
+		const directDependencyCount = Object.keys(
+			(latest && packument.versions?.[latest]?.dependencies) || {},
+		).length;
+		const dependenciesURL = `${npmPackageURL(registryName)}?activeTab=dependencies`;
+		rows.push([
+			field("Maintainers", String(packument.maintainers?.length ?? 0)),
+			field(
+				"Direct <wbr/>Dependencies",
+				directDependencyCount
+					? `<a href="${escapeHTML(dependenciesURL)}">${directDependencyCount}</a>`
+					: "0",
+			),
+		]);
+	}
+
+	if (installTree) {
+		rows.push([field("Install tree", installTree, 2)]);
+	}
+
+	return renderTable(rows, []);
 };

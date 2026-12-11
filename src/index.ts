@@ -1,7 +1,9 @@
 import type { DangerDSLType, JSONDiff } from "danger";
 import { checkPackageDiff, packageDiffForCreatedFile } from "./checks";
-import type { NewDependencyReports, Options } from "./checks";
+import type { CompactCollector, NewDependencyReports, Options } from "./checks";
+import { postCompactReports } from "./compact";
 import { packageLink, renderRegistryTable } from "./registry";
+import { createReuseClassifier } from "./reuse";
 
 export type { Options } from "./checks";
 export {
@@ -50,19 +52,41 @@ const postNewDependencyReports = (reports: NewDependencyReports): void => {
  */
 export default async function bun(options: Options = {}): Promise<void> {
 	const { modified_files, created_files } = danger.git;
+	const changedPaths = [...modified_files, ...created_files].filter((file) =>
+		/(^|\/)package\.json$/.test(file),
+	);
 	const paths = options.pathToPackageJSON
 		? [options.pathToPackageJSON]
-		: [...modified_files, ...created_files].filter((file) =>
-				/(^|\/)package\.json$/.test(file),
-			);
+		: changedPaths;
+
+	const diffs = new Map<string, Promise<JSONDiff>>();
+	const diffFor = (path: string): Promise<JSONDiff> => {
+		let diff = diffs.get(path);
+		if (!diff) {
+			diff = packageJSONDiffFor(path);
+			diffs.set(path, diff);
+		}
+		return diff;
+	};
 
 	const reports: NewDependencyReports = {};
+	const compact: CompactCollector | undefined = options.compact
+		? {
+				isReused: createReuseClassifier(changedPaths, diffFor),
+				reports: {},
+				reused: {},
+			}
+		: undefined;
 	const results = await Promise.allSettled(
 		paths.map(async (path) =>
-			checkPackageDiff(path, await packageJSONDiffFor(path), reports, options),
+			checkPackageDiff(path, await diffFor(path), reports, options, compact),
 		),
 	);
-	postNewDependencyReports(reports);
+	if (compact) {
+		await postCompactReports(compact, options.newDependencyLevel ?? "warn");
+	} else {
+		postNewDependencyReports(reports);
+	}
 	const failure = results.find((result) => result.status === "rejected");
 	if (failure) {
 		throw failure.reason;
