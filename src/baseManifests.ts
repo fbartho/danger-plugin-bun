@@ -166,8 +166,8 @@ const renamedFileDiff = async (
  * The diff of a modified `package.json`. Danger's `JSONDiffForFile` reads a renamed file at its new path in the base,
  * which never settles on Danger's local platform and reads as empty on GitHub, so a rename's diff comes from its
  * hunks instead: one `structuredDiffForFile` reports with a different base path, or one whose `JSONDiffForFile`
- * shows it missing at the base and whose diff has hunks. GitHub omits a large file's hunks, so a diff without hunks
- * keeps `JSONDiffForFile`'s result.
+ * shows it missing at the base. GitHub omits a large file's hunks, so a diff without hunks counts as a rename only
+ * when Danger read the file as absent at the base: every top-level key of the checkout's file is new.
  */
 export const modifiedFileDiff = async (
 	path: string,
@@ -179,9 +179,21 @@ export const modifiedFileDiff = async (
 		return renamedFileDiff(path, structured);
 	}
 	const diff = await jsonDiffFor(path);
-	return structured?.chunks.length && missingAtBase(diff)
-		? renamedFileDiff(path, structured, diff)
-		: diff;
+	if (!structured || !missingAtBase(diff)) {
+		return diff;
+	}
+	if (!structured.chunks.length && !(await absentAtBase(path, diff))) {
+		return diff;
+	}
+	return renamedFileDiff(path, structured, diff);
+};
+
+const absentAtBase = async (path: string, diff: JSONDiff): Promise<boolean> => {
+	const head = parseJSON(await readFile(path, "utf8").catch(() => undefined));
+	return (
+		isRecord(head) &&
+		Object.keys(head).every((key) => ownValue(diff, key) !== undefined)
+	);
 };
 
 /** What {@link loadBaseOnlyManifests} reads from Danger. */

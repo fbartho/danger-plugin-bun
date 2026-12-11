@@ -429,11 +429,15 @@ describe("compact mode", () => {
 			RENAME_TIMEOUT_MILLISECONDS,
 		);
 
-		it.each([[true], [false]])(
-			"keeps Danger's diff when GitHub omits a manifest's hunks (compact: %p)",
-			async (compact) => {
-				const before = { name: "app" };
-				const after = { name: "app", devDependencies: { widget: "^2.0.0" } };
+		const after = { name: "app", devDependencies: { widget: "^2.0.0" } };
+		it.each([
+			["a manifest gaining its first section", true, { name: "app" }, true],
+			["a manifest gaining its first section", false, { name: "app" }, true],
+			["a pure rename", true, {}, false],
+			["a pure rename", false, {}, false],
+		])(
+			"reads a GitHub diff without hunks for %s (compact: %p)",
+			async (_case, compact, before, reportsWidget) => {
 				// Danger's GitHub platform writes an absent patch as `undefined`, which parses to no hunks.
 				globals.danger.git.structuredDiffForFile = (path) =>
 					dangerStructuredDiff(
@@ -445,7 +449,12 @@ describe("compact mode", () => {
 					{ [APP_PATH]: await dangerJSONDiff(before, after) },
 					{ compact },
 				);
-				expect(markdowns().join("\n")).toContain(">widget</a></h2>");
+				if (reportsWidget) {
+					expect(markdowns().join("\n")).toContain(">widget</a></h2>");
+				} else {
+					expect(markdowns()).toEqual([]);
+					expect(warnings()).toEqual([]);
+				}
 			},
 		);
 	});
