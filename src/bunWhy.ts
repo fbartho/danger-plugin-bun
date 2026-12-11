@@ -45,6 +45,93 @@ export const runBunWhy = (
 		);
 	});
 
+/** How a dependent depends on the package, from the prefix `bun why` prints. */
+export type BunWhyRelation =
+	"dependency" | "dev" | "peer" | "optional" | "optional peer";
+
+/** A package that `bun why --top` lists as depending on the queried package. */
+export type BunWhyDependent = { relation: BunWhyRelation } & (
+	| { kind: "root" }
+	| { kind: "workspace"; name: string }
+	| { kind: "package"; name: string; version: string }
+);
+
+const HEADER_LINE = /^(\S+)$/;
+const DEPENDENT_LINE =
+	/^ {2}[├└]─ (?:(dev|peer|optional peer|optional) )?(.+?) \(requires .*\)$/;
+/** Bun names a workspace's root package this way; outside a workspace it prints the root's bare name. */
+const ROOT_PACKAGE = "the root package";
+
+const splitVersion = (
+	spec: string,
+): { name: string; version?: string } | undefined => {
+	if (/\s/.test(spec)) {
+		return undefined;
+	}
+	const separator = spec.lastIndexOf("@");
+	return separator > 0
+		? { name: spec.slice(0, separator), version: spec.slice(separator + 1) }
+		: { name: spec };
+};
+
+const parseDependent = (
+	relation: BunWhyRelation,
+	spec: string,
+): BunWhyDependent | undefined => {
+	if (spec === ROOT_PACKAGE) {
+		return { relation, kind: "root" };
+	}
+	const parsed = splitVersion(spec);
+	if (!parsed) {
+		return undefined;
+	}
+	const { name, version } = parsed;
+	if (version === undefined) {
+		return { relation, kind: "root" };
+	}
+	return version === "workspace"
+		? { relation, kind: "workspace", name }
+		: { relation, kind: "package", name, version };
+};
+
+/**
+ * Parses `bun why --top <packageName>` output into the dependents of every installed version of `packageName`.
+ * Returns `undefined` for any line it does not recognize, and for output listing no dependent.
+ */
+export const parseBunWhyTop = (
+	packageName: string,
+	output: string,
+): BunWhyDependent[] | undefined => {
+	const dependents: BunWhyDependent[] = [];
+	let inBlock = false;
+	for (const line of output.split("\n")) {
+		if (line === "") {
+			inBlock = false;
+			continue;
+		}
+		const dependentMatch = DEPENDENT_LINE.exec(line);
+		if (dependentMatch) {
+			const dependent =
+				inBlock &&
+				parseDependent(
+					(dependentMatch[1] ?? "dependency") as BunWhyRelation,
+					dependentMatch[2] ?? "",
+				);
+			if (!dependent) {
+				return undefined;
+			}
+			dependents.push(dependent);
+			continue;
+		}
+		const header = HEADER_LINE.test(line) ? splitVersion(line) : undefined;
+		if (inBlock || header?.name !== packageName || !header.version) {
+			return undefined;
+		}
+		inBlock = true;
+	}
+	return dependents.length ? dependents : undefined;
+};
+
 /** Wraps `bun why` output in a `<details>` block with a fence longer than any backtick run inside it. */
 export const renderBunWhy = (packageName: string, output: string): string => {
 	const clipped =

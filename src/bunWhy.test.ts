@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { runBunWhy, renderBunWhy } from "./bunWhy";
+import { parseBunWhyTop, runBunWhy, renderBunWhy } from "./bunWhy";
 import {
 	mockExecFile,
 	type ExecFileResponder,
@@ -58,6 +58,60 @@ describe("runBunWhy", () => {
 		const result = await runBunWhy("semver");
 		expect(result.status).toBe("ok");
 		expect(result.status === "ok" && result.output).toStartWith("semver@");
+	});
+});
+
+describe("parseBunWhyTop", () => {
+	it("reads every dependent shape Bun 1.4 prints", () => {
+		const output = [
+			"zod@4.6.7",
+			"  ├─ eslint-plugin-react-hooks@7.1.1 (requires ^3.25.0 || ^4.0.0)",
+			"  ├─ peer @ai-sdk/openai@4.0.130 (requires ^3.25.76 || ^4.1.8)",
+			"  ├─ optional peer openai@7.71.0 (requires ^3.25 || ^4.0)",
+			"  ├─ optional gear@1.0.0 (requires ^4)",
+			"  ├─ dev @cue/danger@workspace (requires catalog:)",
+			"  └─ the root package (requires ^4)",
+			"",
+			"zod@3.25.76",
+			"  └─ @scope/app (requires ^3)",
+		].join("\n");
+		expect(parseBunWhyTop("zod", output)).toEqual([
+			{
+				relation: "dependency",
+				kind: "package",
+				name: "eslint-plugin-react-hooks",
+				version: "7.1.1",
+			},
+			{
+				relation: "peer",
+				kind: "package",
+				name: "@ai-sdk/openai",
+				version: "4.0.130",
+			},
+			{
+				relation: "optional peer",
+				kind: "package",
+				name: "openai",
+				version: "7.71.0",
+			},
+			{ relation: "optional", kind: "package", name: "gear", version: "1.0.0" },
+			{ relation: "dev", kind: "workspace", name: "@cue/danger" },
+			{ relation: "dependency", kind: "root" },
+			{ relation: "dependency", kind: "root" },
+		]);
+	});
+
+	it.each([
+		[
+			"a nested tree line",
+			"zod@4.6.7\n  └─ a@1.0.0 (requires ^4)\n  │  └─ b@1.0.0",
+		],
+		["another package's header", "zodiac@1.0.0\n  └─ a@1.0.0 (requires ^1)"],
+		["a dependent before any header", "  └─ a@1.0.0 (requires ^4)"],
+		["a header without dependents", "zod@4.6.7"],
+		["color codes", "zod@4.6.7\n  └─ \u001b[2ma@1.0.0 (requires ^4)\u001b[0m"],
+	])("rejects %s", (_case, output) => {
+		expect(parseBunWhyTop("zod", output)).toBeUndefined();
 	});
 });
 
